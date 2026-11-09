@@ -70,15 +70,11 @@ func TestTypedEstablishmentAndResponseMetadata(t *testing.T) {
 	for i := range req.CreatePDR[0].Payload {
 		req.CreatePDR[0].Payload[i] = 0
 	}
-	response := createdPDRResponseIEs(changes, nil)
-	require.Len(t, response, 1)
-	id, err := response[0].PDRID()
-	require.NoError(t, err)
-	require.Equal(t, uint16(1), id)
-	addr, err := response[0].UEIPAddress()
-	require.NoError(t, err)
-	require.Equal(t, "60.60.0.1", addr.IPv4Address.String())
 	require.Equal(t, uint32(123), changes.CreatePDRs[0].PDI.FTEID.TEID)
+	// fullRuleRequest's PDI has no CH flag on its F-TEID or UE IP Address:
+	// the CP allocated both itself, so per TS 29.244 7.5.3.2/5.21 the UP has
+	// nothing to report back and Created PDR must not appear at all.
+	require.Empty(t, createdPDRResponseIEs(changes, nil))
 }
 
 func TestTypedPatchesPreservePresence(t *testing.T) {
