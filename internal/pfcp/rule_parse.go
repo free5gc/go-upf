@@ -8,6 +8,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/wmnsk/go-pfcp/ie"
 
+	"github.com/free5gc/go-upf/internal/logger"
 	"github.com/free5gc/go-upf/internal/report"
 	"github.com/free5gc/go-upf/internal/rules"
 	utilpfcp "github.com/free5gc/util/pfcp"
@@ -20,11 +21,43 @@ func valueOf[T any](value T, err error) (*T, error) {
 	return &value, nil
 }
 
-func requireRuleField(name string, present bool) error {
+// requireRuleField reports a missing mandatory IE together with its type, as
+// TS 29.244 clause 7.2.3.2 requires the Offending IE in the response.
+func requireRuleField(name string, ieType uint16, present bool) error {
 	if !present {
-		return errors.Wrap(ErrMissingMandatoryIE, name)
+		return &ruleIEError{
+			cause:  ie.CauseMandatoryIEMissing,
+			ieType: ieType,
+			err:    errors.Wrap(ErrMissingMandatoryIE, name),
+		}
 	}
 	return nil
+}
+
+// incorrectRuleField reports a present IE that cannot be decoded.
+func incorrectRuleField(i *ie.IE, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ieErr *ruleIEError
+	if errors.As(err, &ieErr) {
+		return err
+	}
+	return &ruleIEError{
+		cause:  ie.CauseMandatoryIEIncorrect,
+		ieType: i.Type,
+		err:    errors.Wrapf(ErrMissingMandatoryIE, "IE type %d: %v", i.Type, err),
+	}
+}
+
+// ignoreOptionalField treats a semantically incorrect optional IE as not
+// present (TS 29.244 clause 7.6.8). It returns true when the IE must be skipped.
+func ignoreOptionalField(i *ie.IE, err error) bool {
+	if err == nil {
+		return false
+	}
+	logger.PfcpLog.Warnf("ignore incorrect optional IE type %d: %v", i.Type, err)
+	return true
 }
 
 func ruleChildren(i *ie.IE, kind uint16) ([]*ie.IE, error) {
@@ -70,6 +103,15 @@ func ruleChildren(i *ie.IE, kind uint16) ([]*ie.IE, error) {
 	}
 	return children, nil
 }
+
+// setOptional decodes an optional IE, leaving the field unset when it is
+// semantically incorrect.
+func setOptional[T any](i *ie.IE, field **T, get func() (T, error)) {
+	if v, err := get(); !ignoreOptionalField(i, err) {
+		*field = &v
+	}
+}
+
 func cloneIP(ip net.IP) net.IP { return append(net.IP(nil), ip...) }
 
 func parsePDR(i *ie.IE, create bool) (rules.PDRConfig, error) {
@@ -97,26 +139,28 @@ func parsePDR(i *ie.IE, create bool) (rules.PDRConfig, error) {
 		case ie.FARID:
 			p.FARID, err = valueOf(x.FARID())
 		case ie.QERID:
-			var v uint32
-			v, err = x.QERID()
-			p.QERIDs = append(p.QERIDs, v)
+			v, e := x.QERID()
+			if !ignoreOptionalField(x, e) {
+				p.QERIDs = append(p.QERIDs, v)
+			}
 		case ie.URRID:
-			var v uint32
-			v, err = x.URRID()
-			p.URRIDs = append(p.URRIDs, v)
+			v, e := x.URRID()
+			if !ignoreOptionalField(x, e) {
+				p.URRIDs = append(p.URRIDs, v)
+			}
 		}
 		if err != nil {
-			return p, err
+			return p, incorrectRuleField(x, err)
 		}
 	}
-	if err = requireRuleField("PDR ID", hasID); err != nil {
+	if err = requireRuleField("PDR ID", ie.PDRID, hasID); err != nil {
 		return p, err
 	}
 	if create {
-		if err = requireRuleField("Precedence", p.Precedence != nil); err != nil {
+		if err = requireRuleField("Precedence", ie.Precedence, p.Precedence != nil); err != nil {
 			return p, err
 		}
-		if err = requireRuleField("PDI", p.PDI != nil); err != nil {
+		if err = requireRuleField("PDI", ie.PDI, p.PDI != nil); err != nil {
 			return p, err
 		}
 	}
@@ -200,10 +244,10 @@ func parsePDI(i *ie.IE) (*rules.PDI, error) {
 			// ApplicationID was ignored by the existing PDI builder.
 		}
 		if err != nil {
-			return nil, err
+			return nil, incorrectRuleField(x, err)
 		}
 	}
-	if err = requireRuleField("PDI Source Interface", hasSource); err != nil {
+	if err = requireRuleField("PDI Source Interface", ie.SourceInterface, hasSource); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -278,14 +322,14 @@ func parseFAR(i *ie.IE, create bool) (rules.FARConfig, error) {
 			p.BARID, err = valueOf(x.BARID())
 		}
 		if err != nil {
-			return p, err
+			return p, incorrectRuleField(x, err)
 		}
 	}
-	if err = requireRuleField("FAR ID", hasID); err != nil {
+	if err = requireRuleField("FAR ID", ie.FARID, hasID); err != nil {
 		return p, err
 	}
 	if create {
-		err = requireRuleField("Apply Action", p.ApplyAction != nil)
+		err = requireRuleField("Apply Action", ie.ApplyAction, p.ApplyAction != nil)
 	}
 	return p, err
 }
@@ -333,11 +377,12 @@ func parseForwardingParameters(i *ie.IE, create bool) (*rules.ForwardingParamete
 			}
 		}
 		if err != nil {
-			return nil, err
+			return nil, incorrectRuleField(x, err)
 		}
 	}
 	if create {
-		err = requireRuleField("Forwarding Parameters Destination Interface", p.DestinationInterface != nil)
+		err = requireRuleField("Forwarding Parameters Destination Interface",
+			ie.DestinationInterface, p.DestinationInterface != nil)
 	}
 	return p, err
 }
@@ -359,39 +404,54 @@ func parseQER(i *ie.IE, create bool) (rules.QERConfig, error) {
 			p.QERID, err = x.QERID()
 			hasID = err == nil
 		case ie.QERCorrelationID:
-			p.CorrelationID, err = valueOf(x.QERCorrelationID())
+			setOptional(x, &p.CorrelationID, x.QERCorrelationID)
 		case ie.GateStatus:
 			var v uint8
 			v, err = x.GateStatus()
 			if err == nil {
-				p.GateStatus = &rules.GateStatus{Uplink: (v >> 2) & 3, Downlink: v & 3}
-				if p.GateStatus.Uplink > ie.GateStatusClosed || p.GateStatus.Downlink > ie.GateStatusClosed {
-					err = errors.New("invalid Gate Status")
+				// TS 29.244 clause 8.2.7: the spare values 2 and 3 shall be
+				// interpreted as 1 (CLOSED).
+				gs := &rules.GateStatus{Uplink: (v >> 2) & 3, Downlink: v & 3}
+				if gs.Uplink > ie.GateStatusClosed {
+					gs.Uplink = ie.GateStatusClosed
 				}
+				if gs.Downlink > ie.GateStatusClosed {
+					gs.Downlink = ie.GateStatusClosed
+				}
+				p.GateStatus = gs
 			}
 		case ie.MBR:
-			p.MBR, err = parseBitRates(x)
+			if v, e := parseBitRates(x); !ignoreOptionalField(x, e) {
+				p.MBR = v
+			}
 		case ie.GBR:
-			p.GBR, err = parseBitRates(x)
+			if v, e := parseBitRates(x); !ignoreOptionalField(x, e) {
+				p.GBR = v
+			}
 		case ie.QFI:
-			p.QFI, err = valueOf(x.QFI())
-			if err == nil && (*p.QFI == 0 || *p.QFI > 63) {
-				err = errors.New("QFI outside range 1..63")
+			v, e := x.QFI()
+			// Bits 6-8 are spare; QFI 0 is not a valid 5G QoS flow.
+			v &= 0x3f
+			if e == nil && v == 0 {
+				e = errors.New("QFI 0 is not valid")
+			}
+			if !ignoreOptionalField(x, e) {
+				p.QFI = &v
 			}
 		case ie.RQI:
-			p.RQI, err = valueOf(x.RQI())
+			setOptional(x, &p.RQI, x.RQI)
 		case ie.PagingPolicyIndicator:
-			p.PagingPolicyIndicator, err = valueOf(x.PagingPolicyIndicator())
+			setOptional(x, &p.PagingPolicyIndicator, x.PagingPolicyIndicator)
 		}
 		if err != nil {
-			return p, err
+			return p, incorrectRuleField(x, err)
 		}
 	}
-	if err = requireRuleField("QER ID", hasID); err != nil {
+	if err = requireRuleField("QER ID", ie.QERID, hasID); err != nil {
 		return p, err
 	}
 	if create {
-		err = requireRuleField("Gate Status", p.GateStatus != nil)
+		err = requireRuleField("Gate Status", ie.GateStatus, p.GateStatus != nil)
 	}
 	return p, err
 }
@@ -434,9 +494,10 @@ func parseURR(i *ie.IE, create bool) (rules.URRConfig, error) {
 			p.MeasureMethod, err = valueOf(x.MeasurementMethod())
 		case ie.MeasurementInformation:
 			v, e := x.MeasurementInformation()
-			err = e
-			value := uint64(v)
-			p.MeasureInformation = &value
+			if !ignoreOptionalField(x, e) {
+				value := uint64(v)
+				p.MeasureInformation = &value
+			}
 		case ie.MeasurementPeriod:
 			p.MeasurePeriod, err = valueOf(x.MeasurementPeriod())
 			if err == nil && *p.MeasurePeriod <= 0 {
@@ -452,8 +513,7 @@ func parseURR(i *ie.IE, create bool) (rules.URRConfig, error) {
 			}
 		case ie.VolumeThreshold:
 			v, e := x.VolumeThreshold()
-			err = e
-			if e == nil {
+			if !ignoreOptionalField(x, e) {
 				p.VolumeThreshold = &rules.Volume{
 					Flags:    v.Flags,
 					Total:    v.TotalVolume,
@@ -463,8 +523,7 @@ func parseURR(i *ie.IE, create bool) (rules.URRConfig, error) {
 			}
 		case ie.VolumeQuota:
 			v, e := x.VolumeQuota()
-			err = e
-			if e == nil {
+			if !ignoreOptionalField(x, e) {
 				p.VolumeQuota = &rules.Volume{
 					Flags:    v.Flags,
 					Total:    v.TotalVolume,
@@ -474,21 +533,25 @@ func parseURR(i *ie.IE, create bool) (rules.URRConfig, error) {
 			}
 		}
 		if err != nil {
-			return p, err
+			return p, incorrectRuleField(x, err)
 		}
 	}
-	if err = requireRuleField("URR ID", hasID); err != nil {
+	if err = requireRuleField("URR ID", ie.URRID, hasID); err != nil {
 		return p, err
 	}
 	if create {
-		if err = requireRuleField("Measurement Method", p.MeasureMethod != nil); err != nil {
+		if err = requireRuleField("Measurement Method", ie.MeasurementMethod, p.MeasureMethod != nil); err != nil {
 			return p, err
 		}
-		if err = requireRuleField("Reporting Triggers", p.ReportingTriggers != nil); err != nil {
+		if err = requireRuleField("Reporting Triggers", ie.ReportingTriggers, p.ReportingTriggers != nil); err != nil {
 			return p, err
 		}
 		if *p.ReportingTriggers&report.RPT_TRIG_PERIO != 0 && (p.MeasurePeriod == nil || *p.MeasurePeriod <= 0) {
-			return p, errors.New("invalid measurement period for PERIO trigger")
+			return p, &ruleIEError{
+				cause:  ie.CauseConditionalIEMissing,
+				ieType: ie.MeasurementPeriod,
+				err:    errors.Wrap(ErrMissingConditionalIE, "Measurement Period required by PERIO trigger"),
+			}
 		}
 	}
 	return p, nil
@@ -511,18 +574,19 @@ func parseBAR(i *ie.IE, create bool) (rules.BARConfig, error) {
 			p.BARID, err = x.BARID()
 			hasID = err == nil
 		case ie.DownlinkDataNotificationDelay:
-			p.DownlinkDataNotificationDelay, err = valueOf(x.DownlinkDataNotificationDelay())
+			setOptional(x, &p.DownlinkDataNotificationDelay, x.DownlinkDataNotificationDelay)
 		case ie.SuggestedBufferingPacketsCount:
 			v, e := x.SuggestedBufferingPacketsCount()
-			err = e
-			value := uint16(v)
-			p.SuggestedBufferingPacketsCount = &value
+			if !ignoreOptionalField(x, e) {
+				value := uint16(v)
+				p.SuggestedBufferingPacketsCount = &value
+			}
 		}
 		if err != nil {
-			return p, err
+			return p, incorrectRuleField(x, err)
 		}
 	}
-	return p, requireRuleField("BAR ID", hasID)
+	return p, requireRuleField("BAR ID", ie.BARID, hasID)
 }
 
 func parseCreatePDR(i *ie.IE) (rules.PDRConfig, error) { return parsePDR(i, true) }

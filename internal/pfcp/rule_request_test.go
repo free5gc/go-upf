@@ -157,16 +157,6 @@ func TestTypedParserRejectsMissingAndMalformedFields(t *testing.T) {
 		},
 		{"BAR ID", &message.SessionModificationRequest{CreateBAR: ie.NewCreateBAR()}, ErrMissingMandatoryIE},
 		{
-			"QFI zero",
-			&message.SessionModificationRequest{UpdateQER: []*ie.IE{ie.NewUpdateQER(ie.NewQERID(1), ie.NewQFI(0))}},
-			ErrMissingMandatoryIE,
-		},
-		{
-			"short MBR",
-			&message.SessionModificationRequest{UpdateQER: []*ie.IE{ie.NewUpdateQER(ie.NewQERID(1), ie.New(ie.MBR, []byte{1}))}},
-			ErrMissingMandatoryIE,
-		},
-		{
 			"truncated SDF",
 			&message.SessionModificationRequest{
 				CreatePDR: []*ie.IE{
@@ -176,7 +166,7 @@ func TestTypedParserRejectsMissingAndMalformedFields(t *testing.T) {
 					),
 				},
 			},
-			ErrRuleCreationModificationFailed,
+			ErrMissingMandatoryIE,
 		},
 	}
 	for _, tt := range tests {

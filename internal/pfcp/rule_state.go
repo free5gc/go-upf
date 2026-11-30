@@ -26,6 +26,9 @@ type RuleState struct {
 	removedURRs  map[uint32]struct{}
 	barOverrides map[uint8]*rules.BARConfig
 	removedBARs  map[uint8]struct{}
+	// detachedPDRs holds the QER/URR lists of PDRs that implicitly referenced a
+	// QER/URR removed by this request; the datapath must apply them as well.
+	detachedPDRs map[uint16]rules.PDRPatch
 }
 
 // ValidateRuleState checks the complete request without changing Session or
@@ -42,6 +45,9 @@ func (s *Session) ValidateRuleState(changes *rules.RuleChangeSet) (*RuleState, e
 		return nil, err
 	}
 	state.buildOverlays(changes)
+	if err := state.detachRemovedReferences(changes); err != nil {
+		return nil, err
+	}
 	if err := state.validateReferences(); err != nil {
 		return nil, err
 	}
@@ -361,6 +367,108 @@ func validateRuleOperations[K comparable, C, U any](
 	}
 
 	return operations, nil
+}
+
+// detachRemovedReferences drops removed QER/URR IDs from PDRs that did not
+// list them explicitly in this request. TS 29.244 clause 5.2.2.3.1 lets the CP
+// function remove a URR at any time, and an Update PDR without QER/URR IDs
+// keeps the current lists, so these references are stale rather than invalid.
+// References listed explicitly by Create/Update PDR are still rejected.
+func (state *RuleState) detachRemovedReferences(changes *rules.RuleChangeSet) error {
+	if len(state.removedQERs) == 0 && len(state.removedURRs) == 0 {
+		return nil
+	}
+	explicitQER := make(map[uint16]struct{})
+	explicitURR := make(map[uint16]struct{})
+	for _, c := range changes.CreatePDRs {
+		explicitQER[c.PDRID] = struct{}{}
+		explicitURR[c.PDRID] = struct{}{}
+	}
+	for _, p := range changes.UpdatePDRs {
+		if p.QERIDs != nil {
+			explicitQER[p.PDRID] = struct{}{}
+		}
+		if p.URRIDs != nil {
+			explicitURR[p.PDRID] = struct{}{}
+		}
+	}
+	filter := func(ids []uint32, removed map[uint32]struct{}) ([]uint32, bool) {
+		kept := make([]uint32, 0, len(ids))
+		for _, id := range ids {
+			if _, gone := removed[id]; !gone {
+				kept = append(kept, id)
+			}
+		}
+		return kept, len(kept) != len(ids)
+	}
+	detached := make(map[uint16]*rules.PDRConfig)
+	err := state.RangePDR(func(id uint16, c *rules.PDRConfig) error {
+		patch := rules.PDRPatch{PDRID: id}
+		changed := false
+		if _, explicit := explicitQER[id]; !explicit {
+			if kept, ok := filter(c.QERIDs, state.removedQERs); ok {
+				patch.QERIDs, changed = kept, true
+			}
+		}
+		if _, explicit := explicitURR[id]; !explicit {
+			if kept, ok := filter(c.URRIDs, state.removedURRs); ok {
+				patch.URRIDs, changed = kept, true
+			}
+		}
+		if changed {
+			n := c.Merge(patch)
+			detached[id] = &n
+			if state.detachedPDRs == nil {
+				state.detachedPDRs = make(map[uint16]rules.PDRPatch)
+			}
+			state.detachedPDRs[id] = patch
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for id, c := range detached {
+		state.pdrOverrides[id] = c
+	}
+	return nil
+}
+
+// executionChanges returns changes extended with the PDR updates created by
+// detachRemovedReferences. The input change set is not modified.
+func (state *RuleState) executionChanges(changes *rules.RuleChangeSet) rules.RuleChangeSet {
+	execution := *changes
+	if len(state.detachedPDRs) == 0 {
+		return execution
+	}
+	execution.UpdatePDRs = append([]rules.PDRPatch(nil), changes.UpdatePDRs...)
+	pending := make(map[uint16]rules.PDRPatch, len(state.detachedPDRs))
+	for id, p := range state.detachedPDRs {
+		pending[id] = p
+	}
+	for i := range execution.UpdatePDRs {
+		p := &execution.UpdatePDRs[i]
+		d, ok := pending[p.PDRID]
+		if !ok {
+			continue
+		}
+		if d.QERIDs != nil {
+			p.QERIDs = d.QERIDs
+		}
+		if d.URRIDs != nil {
+			p.URRIDs = d.URRIDs
+		}
+		delete(pending, p.PDRID)
+	}
+	ids := make([]uint16, 0, len(pending))
+	for id := range pending {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		execution.UpdatePDRs = append(execution.UpdatePDRs, pending[id])
+	}
+	return execution
 }
 
 func (state *RuleState) validateReferences() error {

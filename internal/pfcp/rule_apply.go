@@ -27,7 +27,7 @@ func (s *Session) applyRuleChanges(
 	removed := uint32Set(changes.RemoveURRs)
 	explicitQueries := uint32Set(changes.QueryURRs)
 	// Own the augmented query slice, leaving the parsed request unchanged.
-	execution := *changes
+	execution := state.executionChanges(changes)
 	execution.QueryURRs = append([]uint32(nil), changes.QueryURRs...)
 	for _, id := range terminalIDs {
 		if _, deleting := removed[id]; deleting {

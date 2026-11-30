@@ -60,9 +60,19 @@ func TestRuleTransactionPublishesOnlyAfterCompleteSuccess(t *testing.T) {
 	_, err = s.applyRuleChanges(changes, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1000), s.QERIDs[7].MBR.UplinkBps)
-	_, err = s.applyRuleChanges(&rules.RuleChangeSet{RemoveQERs: []uint32{7}}, false, nil)
+	_, err = s.applyRuleChanges(&rules.RuleChangeSet{RemoveFARs: []uint32{1}}, false, nil)
 	require.Error(t, err)
 	require.Equal(t, 2, d.calls, "invalid references must fail before execution")
+	// An inherited QER reference is detached and sent to the datapath.
+	d.apply = func(c *rules.RuleChangeSet) (*forwarder.ApplyResult, error) {
+		require.Equal(t, []rules.PDRPatch{{PDRID: 11, QERIDs: []uint32{}}}, c.UpdatePDRs)
+		require.Equal(t, []uint32{7}, c.RemoveQERs)
+		return &forwarder.ApplyResult{}, nil
+	}
+	_, err = s.applyRuleChanges(&rules.RuleChangeSet{RemoveQERs: []uint32{7}}, false, nil)
+	require.NoError(t, err)
+	require.Empty(t, s.PDRIDs[11].QERIDs)
+	require.Equal(t, 3, d.calls)
 }
 
 func TestRuleTransactionRejectsURRReferenceUnderflow(t *testing.T) {

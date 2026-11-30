@@ -93,14 +93,16 @@ func TestRuleStateRejectsDanglingPDRReferences(t *testing.T) {
 			},
 		},
 		{
-			name: "QER",
+			name: "explicit QER",
 			plan: &rules.RuleChangeSet{
+				UpdatePDRs: []rules.PDRPatch{{PDRID: 11, QERIDs: []uint32{7}}},
 				RemoveQERs: []uint32{7},
 			},
 		},
 		{
-			name: "URR",
+			name: "explicit URR",
 			plan: &rules.RuleChangeSet{
+				UpdatePDRs: []rules.PDRPatch{{PDRID: 11, URRIDs: []uint32{3}}},
 				RemoveURRs: []uint32{3},
 			},
 		},
@@ -128,13 +130,62 @@ func TestRuleStateRejectsDanglingPDRReferences(t *testing.T) {
 func TestRuleStateMergesPartialPDRUpdate(t *testing.T) {
 	sess := newRuleStateTestSession()
 	plan := &rules.RuleChangeSet{
-		UpdatePDRs: []rules.PDRPatch{{PDRID: 11}},
+		UpdatePDRs: []rules.PDRPatch{{PDRID: 11, Precedence: statePtr(uint32(5))}},
 		RemoveQERs: []uint32{7},
 	}
 
-	_, err := sess.ValidateRuleState(plan)
-	if !errors.Is(err, ErrRuleCreationModificationFailed) {
-		t.Fatalf("omitted QERIDs incorrectly cleared the saved reference: %v", err)
+	state, err := sess.ValidateRuleState(plan)
+	if err != nil {
+		t.Fatalf("removing an inherited QER reference was rejected: %v", err)
+	}
+	effective, _ := state.PDR(11)
+	if len(effective.QERIDs) != 0 || !reflect.DeepEqual(effective.URRIDs, []uint32{3}) ||
+		*effective.Precedence != 5 {
+		t.Fatalf("unexpected effective PDR: %+v", effective)
+	}
+	execution := state.executionChanges(plan)
+	if len(execution.UpdatePDRs) != 1 || execution.UpdatePDRs[0].QERIDs == nil ||
+		len(execution.UpdatePDRs[0].QERIDs) != 0 || execution.UpdatePDRs[0].URRIDs != nil ||
+		*execution.UpdatePDRs[0].Precedence != 5 {
+		t.Fatalf("execution did not clear the QER list of PDR 11: %+v", execution.UpdatePDRs)
+	}
+	if plan.UpdatePDRs[0].QERIDs != nil {
+		t.Fatal("executionChanges modified the parsed change set")
+	}
+}
+
+// TS 29.244 clause 5.2.2.3.1 allows the CP function to remove a URR/QER while
+// a PDR still inherits it; the reference is detached instead of rejected.
+func TestRuleStateDetachesRemovedQERAndURR(t *testing.T) {
+	sess := newRuleStateTestSession()
+	sess.PDRIDs[12] = &rules.PDRConfig{PDRID: 12, FARID: statePtr(uint32(1)), URRIDs: []uint32{3}}
+	sess.URRIDs[3].refPdrNum = 2
+	sess.QERIDs[8] = &rules.QERConfig{QERID: 8}
+	sess.PDRIDs[11].QERIDs = []uint32{7, 8}
+	plan := &rules.RuleChangeSet{RemoveQERs: []uint32{7}, RemoveURRs: []uint32{3}}
+
+	state, err := sess.ValidateRuleState(plan)
+	if err != nil {
+		t.Fatalf("removing inherited references was rejected: %v", err)
+	}
+	execution := state.executionChanges(plan)
+	want := []rules.PDRPatch{
+		{PDRID: 11, QERIDs: []uint32{8}, URRIDs: []uint32{}},
+		{PDRID: 12, URRIDs: []uint32{}},
+	}
+	if !reflect.DeepEqual(execution.UpdatePDRs, want) {
+		t.Fatalf("unexpected datapath PDR updates: %+v", execution.UpdatePDRs)
+	}
+	if state.urrRefCounts[3] != 0 {
+		t.Fatalf("URR 3 reference count = %d, want 0", state.urrRefCounts[3])
+	}
+	state.Commit()
+	if !reflect.DeepEqual(sess.PDRIDs[11].QERIDs, []uint32{8}) || len(sess.PDRIDs[11].URRIDs) != 0 ||
+		len(sess.PDRIDs[12].URRIDs) != 0 {
+		t.Fatalf("stale references committed: %+v %+v", sess.PDRIDs[11], sess.PDRIDs[12])
+	}
+	if _, ok := sess.QERIDs[7]; ok {
+		t.Fatal("QER 7 was not removed")
 	}
 }
 
