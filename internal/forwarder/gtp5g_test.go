@@ -216,10 +216,7 @@ func TestGtp5g_CreateRules(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// TODO: should apply PERIO updateURR and receive final report from old URR
 		require.Empty(t, result.USAReports)
-		// require.NotNil(t, r)
-		// require.Equal(t, r.URRID, uint32(1))
 	})
 
 	t.Run("remove rules", func(t *testing.T) {

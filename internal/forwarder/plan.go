@@ -1,6 +1,7 @@
 package forwarder
 
 import (
+	"maps"
 	"syscall"
 	"time"
 
@@ -69,6 +70,13 @@ type urrPlan struct {
 
 	ReportingTrigger report.ReportingTrigger
 	MeasurePeriod    time.Duration
+}
+
+func (p *urrPlan) periodicReportPeriod() time.Duration {
+	if p.ReportingTrigger.PERIO() {
+		return p.MeasurePeriod
+	}
+	return 0
 }
 
 // barPlan contains validated BAR operation parameters
@@ -510,16 +518,56 @@ func (g *Gtp5g) executeModificationPlan(
 		applied.RemoveFARs = append(applied.RemoveFARs, p)
 	}
 
-	// Delay non-kernel FAR side effects until the transaction has succeeded.
+	// 3GPP TS 29.244 V17.9.0, clause 6.3.3.3: a rejected modification
+	// retains the existing session context. Apply these side effects on success.
 	if transactional {
 		for _, p := range applied.UpdateFARs {
 			if p.ApplyAction != nil {
 				g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
 			}
 		}
+		g.applyURRTimerUpdates(plan.Rollback, applied)
 	}
 
 	return result, executionErr
+}
+
+func (g *Gtp5g) applyURRTimerUpdates(before *rollbackPlan, applied *modificationPlan) {
+	if len(applied.UpdateURRs) == 0 {
+		return
+	}
+
+	previous := make(map[uint32]*urrPlan, len(before.URRs)+len(applied.CreateURRs))
+	maps.Copy(previous, before.URRs)
+	for _, p := range applied.CreateURRs {
+		previous[p.URRID] = p
+	}
+
+	// 3GPP TS 29.244 V17.9.0, Table 7.5.4.4-1: Reporting Triggers and
+	// Measurement Period are supplied when changed. Apply the patches in order
+	// to retain each omitted setting and schedule only the final result.
+	updated := make(map[uint32]urrPlan, len(applied.UpdateURRs))
+	for _, p := range applied.UpdateURRs {
+		current, ok := updated[p.URRID]
+		if !ok {
+			current = *previous[p.URRID]
+		}
+		applyURRTimerAttrs(&current, p.Attrs)
+		updated[p.URRID] = current
+	}
+	for id, current := range updated {
+		oldPeriod := previous[id].periodicReportPeriod()
+		newPeriod := current.periodicReportPeriod()
+		if oldPeriod == newPeriod {
+			continue
+		}
+		if oldPeriod > 0 {
+			g.ps.DelPeriodReportTimer(applied.SEID, id)
+		}
+		if newPeriod > 0 {
+			g.ps.AddPeriodReportTimer(applied.SEID, id, newPeriod)
+		}
+	}
 }
 
 // A failed Create triggers compensation for earlier successful Creates.

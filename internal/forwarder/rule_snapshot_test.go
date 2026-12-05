@@ -222,37 +222,43 @@ func TestCleanupRejectsNonRemovalOperations(t *testing.T) {
 }
 
 func TestURRCompilerRetainsTimerSettings(t *testing.T) {
-	period := time.Second
+	period := 30 * time.Second
 	triggers := uint32(1)
 	p := compileURR(10, rules.URRConfig{URRID: 20, ReportingTriggers: &triggers, MeasurePeriod: &period}, OpCreate)
 	require.True(t, p.ReportingTrigger.PERIO())
-	require.Equal(t, time.Second, p.MeasurePeriod)
-	require.Contains(t, p.Attrs, nl.Attr{Type: gtp5gnl.URR_MEASUREMENT_PERIOD, Value: nl.AttrU32(time.Second)})
+	require.Equal(t, period, p.MeasurePeriod)
+	require.Len(t, p.Attrs, 2)
+	attr := p.Attrs[1]
+	require.EqualValues(t, gtp5gnl.URR_MEASUREMENT_PERIOD, attr.Type)
+	encoded := make([]byte, attr.Value.Len())
+	_, err := attr.Value.Encode(encoded)
+	require.NoError(t, err)
+	value, _, err := nl.DecodeAttrU32(encoded)
+	require.NoError(t, err)
+	require.Equal(t, uint32(period), value)
 }
 
 func TestURRSnapshotPreservesOmittedReportingFields(t *testing.T) {
 	d := &snapshotDriver{}
 	s := NewSessionDatapath(d, 10).(*sessionDatapath)
-	attrs := []nl.Attr{
-		{Type: gtp5gnl.URR_MEASUREMENT_METHOD, Value: nl.AttrU8(3)},
-		{Type: gtp5gnl.URR_REPORTING_TRIGGER, Value: nl.AttrU32(1)},
-		{Type: gtp5gnl.URR_MEASUREMENT_PERIOD, Value: nl.AttrU32(time.Second)},
-	}
-	_, err := s.executeEstablishmentPlan(&modificationPlan{
-		SEID:       10,
-		CreateURRs: []*urrPlan{{URRID: 20, OID: gtp5gnl.OID{10, 20}, Attrs: attrs}},
+	oldPeriod, newPeriod := 10*time.Second, 60*time.Second
+	method, triggers := uint8(3), uint32(1)
+	_, err := s.Establish(&rules.RuleChangeSet{
+		SEID: 10,
+		CreateURRs: []rules.URRConfig{{
+			URRID: 20, MeasureMethod: &method, ReportingTriggers: &triggers, MeasurePeriod: &oldPeriod,
+		}},
 	})
 	require.NoError(t, err)
-	_, err = s.executeModificationPlan(&modificationPlan{SEID: 10, UpdateURRs: []*urrPlan{{
-		URRID: 20,
-		Attrs: []nl.Attr{{Type: gtp5gnl.URR_MEASUREMENT_PERIOD, Value: nl.AttrU32(2 * time.Second)}},
+	_, err = s.Modify(&rules.RuleChangeSet{SEID: 10, UpdateURRs: []rules.URRPatch{{
+		URRID: 20, MeasurePeriod: &newPeriod,
 	}}})
 	require.NoError(t, err)
-	require.Equal(t, time.Second, d.seen.Rollback.URRs[20].MeasurePeriod)
+	require.Equal(t, oldPeriod, d.seen.Rollback.URRs[20].MeasurePeriod)
 	_, err = s.executeModificationPlan(&modificationPlan{SEID: 10, RemoveURRs: []*urrPlan{{URRID: 20}}})
 	require.NoError(t, err)
 	old := d.seen.Rollback.URRs[20]
-	require.Equal(t, 2*time.Second, old.MeasurePeriod)
+	require.Equal(t, newPeriod, old.MeasurePeriod)
 	require.Contains(t, old.Attrs, nl.Attr{Type: gtp5gnl.URR_MEASUREMENT_METHOD, Value: nl.AttrU8(3)})
 	require.True(t, old.ReportingTrigger.PERIO())
 	require.Len(t, old.Attrs, 3)
