@@ -143,11 +143,12 @@ func TestUpdateURRPeriodicTimer(t *testing.T) {
 			wantGroup: slowAnchor,
 		},
 		{
-			name: "apply both patches",
-			patches: []rules.URRPatch{
-				{URRID: target, MeasurePeriod: &fast},
-				{URRID: target, ReportingTriggers: &periodic},
-			},
+			name:    "disable before changing both fields",
+			patches: []rules.URRPatch{{URRID: target, ReportingTriggers: &otherTrigger}},
+		},
+		{
+			name:      "enable periodic reports and change period in one update",
+			patches:   []rules.URRPatch{{URRID: target, MeasurePeriod: &fast, ReportingTriggers: &periodic}},
 			wantGroup: fastAnchor,
 		},
 	}
@@ -175,13 +176,24 @@ func TestUpdateURRPeriodicTimer(t *testing.T) {
 	}
 
 	const newURR = 4
+	volumeMeasurement := uint8(0x02)
+	// TS 29.244 V17.9.0, clause 6.3.3.2: create and update the same rule in separate requests.
 	_, err = s.Modify(&rules.RuleChangeSet{
-		SEID:       seid,
-		CreateURRs: []rules.URRConfig{{URRID: newURR, ReportingTriggers: &periodic, MeasurePeriod: &slow}},
-		UpdateURRs: []rules.URRPatch{{URRID: newURR, MeasurePeriod: &fast}},
+		SEID: seid,
+		CreateURRs: []rules.URRConfig{{
+			URRID: newURR, MeasureMethod: &volumeMeasurement, ReportingTriggers: &periodic, MeasurePeriod: &slow,
+		}},
 	})
 	require.NoError(t, err)
 	waitForTimerUpdates(200)
+	require.Contains(t, waitTick(slowAnchor), uint32(newURR))
+
+	_, err = s.Modify(&rules.RuleChangeSet{
+		SEID:       seid,
+		UpdateURRs: []rules.URRPatch{{URRID: newURR, MeasurePeriod: &fast}},
+	})
+	require.NoError(t, err)
+	waitForTimerUpdates(201)
 	require.Contains(t, waitTick(fastAnchor), uint32(newURR))
 	require.NotContains(t, waitTick(slowAnchor), uint32(newURR))
 }
