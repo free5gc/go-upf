@@ -144,7 +144,7 @@ func (s *sessionDatapath) buildRollbackPlan(plan *modificationPlan) (*rollbackPl
 		func(p *urrPlan) uint32 { return p.URRID },
 		func(id uint32, old ruleConfig) {
 			before.URRs[id] = &urrPlan{OID: old.OID, Attrs: old.Attrs, URRID: id}
-			restoreURRTimer(before.URRs[id])
+			applyURRTimerAttrs(before.URRs[id], old.Attrs)
 		}); err != nil {
 		return nil, errors.Wrap(err, "URR rollback")
 	}
@@ -201,18 +201,19 @@ func (s *sessionDatapath) publish(result *executionResult) {
 		func(p *barPlan) ruleConfig { return ruleConfig{OID: p.OID, Attrs: p.Attrs} }, mergeRuleAttrs)
 }
 
-// restoreURRTimer reads the backend timer settings needed by rollback.
-// Counter restoration still requires kernel support. Duration decoding retains
-// the existing applied-attribute representation.
-func restoreURRTimer(p *urrPlan) {
-	for _, attr := range p.Attrs {
+// applyURRTimerAttrs overlays the timer settings supplied by a rule configuration.
+func applyURRTimerAttrs(p *urrPlan, attrs []nl.Attr) {
+	for _, attr := range attrs {
 		switch attr.Type {
 		case gtp5gnl.URR_REPORTING_TRIGGER:
 			if v, ok := attr.Value.(nl.AttrU32); ok {
 				p.ReportingTrigger.Flags = uint32(v)
 			}
 		case gtp5gnl.URR_MEASUREMENT_PERIOD:
-			if v, ok := attr.Value.(nl.AttrU32); ok {
+			switch v := attr.Value.(type) {
+			case urrMeasurementPeriod:
+				p.MeasurePeriod = time.Duration(v)
+			case nl.AttrU32:
 				p.MeasurePeriod = time.Duration(v)
 			}
 		}
