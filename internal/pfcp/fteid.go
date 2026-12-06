@@ -221,6 +221,11 @@ func (r *fteidRequest) pdi(ies []*ie.IE, create bool) ([]*ie.IE, bool, error) {
 		return r.referTo(ies, pdiAt, pdrID, &endpointRef{id: id, pdi: pdi})
 	}
 	r.endpointRefs[pdrID] = nil
+	// More than one Local F-TEID in a PDI (Table 7.5.2.2-2 allows at most one) is rejected here rather than
+	// letting localFTEID validate one of them while rule parsing installs another.
+	if first := slices.IndexFunc(pdi, isFTEID); first >= 0 && slices.IndexFunc(pdi[first+1:], isFTEID) >= 0 {
+		return ies, false, ErrRuleCreationModificationFailed
+	}
 	teid, err := r.localFTEID(pdi, r.localTEID(pdrID), create)
 	if err != nil || teid == 0 {
 		return ies, false, err

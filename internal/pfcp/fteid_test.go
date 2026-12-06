@@ -559,3 +559,28 @@ func TestMovingFTEIDToTrafficEndpointKeepsAllocationOwner(t *testing.T) {
 	require.Same(t, session, use.owner)
 	require.Equal(t, 1, use.pdrs)
 }
+
+func TestPDIRejectsAmbiguousLocalFTEID(t *testing.T) {
+	s, d, peer := newFTEIDFixture(t, false)
+	alloc := &s.dispatcher.node.fteids
+
+	victim := establish(t, s, peer, 0x10, uplinkPDR(1, chooseFTEID(0)))
+	requireCause(t, ie.CauseRequestAccepted, victim.Cause)
+	owned := createdFTEIDs(t, victim.CreatedPDR)[1].TEID
+	victimSession, err := s.dispatcher.node.Session(upSEID(t, victim))
+	require.NoError(t, err)
+
+	// A PDI with two Local F-TEID IEs is rejected outright (Table 7.5.2.2-2 allows at most one), even though
+	// the first of the two - an unused TEID - would pass ownership validation on its own: accepting it would
+	// leave the second, unvalidated TEID (here, another session's) to reach whichever rule installation
+	// actually uses from the PDI.
+	ambiguous := ie.NewCreatePDR(ie.NewPDRID(2), ie.NewPrecedence(255),
+		ie.NewPDI(ie.NewSourceInterface(ie.SrcInterfaceAccess), cpFTEID(0xBEEF), cpFTEID(owned)), ie.NewFARID(1))
+	rsp := establish(t, s, peer, 0x11, ambiguous)
+	requireCause(t, ie.CauseRuleCreationModificationFailure, rsp.Cause)
+	require.Nil(t, rsp.UPFSEID)
+
+	_, installed := d.pdrs[2]
+	require.False(t, installed, "a rejected establishment must install nothing")
+	require.Same(t, victimSession, alloc.teids[owned].owner)
+}
