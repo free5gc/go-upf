@@ -304,14 +304,24 @@ func (g *Gtp5g) HandleReport(handler report.Handler) {
 	g.ps.Handle(handler, g.psQueryURR)
 }
 
+// farBuffers reports whether the FAR's action in the datapath buffers packets.
+func (g *Gtp5g) farBuffers(oid gtp5gnl.OID) bool {
+	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
+	if err != nil {
+		g.log.Errorf("farBuffers err: %+v", err)
+		return false
+	}
+	return far.Action&report.APPLY_ACT_BUFF != 0
+}
+
+// applyAction drops or forwards, by the FAR's new action, the packets that
+// the FAR buffered. It runs once the FAR is updated, so that the packets
+// go with the new forwarding parameters.
 func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) {
 	oid := gtp5gnl.OID{lSeid, uint64(farid)}
 	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
 	if err != nil {
 		g.log.Errorf("applyAction err: %+v", err)
-		return
-	}
-	if far.Action&report.APPLY_ACT_BUFF == 0 {
 		return
 	}
 	switch {
