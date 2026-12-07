@@ -2,6 +2,7 @@ package forwarder
 
 import (
 	"fmt"
+	"time"
 	"unsafe"
 
 	"github.com/khirono/go-nl"
@@ -207,6 +208,16 @@ func compileQER(seid uint64, p rules.QERConfig, op OpType) *qerPlan {
 	return plan
 }
 
+// urrMeasurementPeriod retains the full duration for userspace timers and
+// snapshots while keeping the existing backend attribute encoding.
+type urrMeasurementPeriod time.Duration
+
+func (p urrMeasurementPeriod) Len() int { return nl.AttrU32(p).Len() }
+
+func (p urrMeasurementPeriod) Encode(b []byte) (int, error) {
+	return nl.AttrU32(p).Encode(b)
+}
+
 func compileURR(seid uint64, p rules.URRConfig, op OpType) *urrPlan {
 	plan := &urrPlan{OID: gtp5gnl.OID{seid, uint64(p.URRID)}, URRID: p.URRID}
 	if p.MeasureMethod != nil {
@@ -218,9 +229,11 @@ func compileURR(seid uint64, p rules.URRConfig, op OpType) *urrPlan {
 			plan.ReportingTrigger.Flags = *p.ReportingTriggers
 		}
 	}
-	// Keep existing backend duration encoding during this migration.
 	if p.MeasurePeriod != nil {
-		plan.Attrs = append(plan.Attrs, nl.Attr{Type: gtp5gnl.URR_MEASUREMENT_PERIOD, Value: nl.AttrU32(*p.MeasurePeriod)})
+		plan.Attrs = append(plan.Attrs, nl.Attr{
+			Type:  gtp5gnl.URR_MEASUREMENT_PERIOD,
+			Value: urrMeasurementPeriod(*p.MeasurePeriod),
+		})
 		if op == OpCreate {
 			plan.MeasurePeriod = *p.MeasurePeriod
 		}
