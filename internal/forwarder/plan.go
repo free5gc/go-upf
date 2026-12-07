@@ -388,7 +388,11 @@ func (g *Gtp5g) executeModificationPlan(
 		applied.CreatePDRs = append(applied.CreatePDRs, p)
 	}
 
+	// Whether each update stops its FAR buffering, read before the update. The
+	// buffered packets go once the FAR has its new forwarding parameters.
+	stopsBuffering := make(map[*farPlan]bool, len(plan.UpdateFARs))
 	for _, p := range plan.UpdateFARs {
+		stopsBuffering[p] = p.ApplyAction != nil && !p.ApplyAction.BUFF() && g.farBuffers(p.OID)
 		if err := gtp5gnl.UpdateFAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
 			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdateFAR[%#x] failed", p.FARID)
 			if handleFailure(wrapped) {
@@ -397,7 +401,7 @@ func (g *Gtp5g) executeModificationPlan(
 			continue
 		}
 		applied.UpdateFARs = append(applied.UpdateFARs, p)
-		if !transactional && p.ApplyAction != nil {
+		if !transactional && stopsBuffering[p] {
 			g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
 		}
 	}
@@ -522,7 +526,7 @@ func (g *Gtp5g) executeModificationPlan(
 	// retains the existing session context. Apply these side effects on success.
 	if transactional {
 		for _, p := range applied.UpdateFARs {
-			if p.ApplyAction != nil {
+			if stopsBuffering[p] {
 				g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
 			}
 		}
