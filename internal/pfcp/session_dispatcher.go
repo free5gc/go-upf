@@ -13,6 +13,13 @@ import (
 	"github.com/free5gc/go-upf/internal/rules"
 )
 
+// UE IP Address IE flag bits (TS 29.244 8.2.62): set when the CP delegates
+// IPv4/IPv6 allocation to the UP function instead of supplying an address.
+const (
+	ueIPAddressCHV4 = 0x10
+	ueIPAddressCHV6 = 0x20
+)
+
 // hasPeerAssociation checks the current association records using the
 // transport address instead of trusting the Node ID supplied by a request.
 func (d *Dispatcher) hasPeerAssociation(addr net.Addr) bool {
@@ -441,8 +448,15 @@ func createdPDRResponseIEs(changes *rules.RuleChangeSet, fteids *fteidRequest) [
 				ies = append(ies, fteids.fteid(teid))
 			}
 		}
-		if p.PDI != nil && p.PDI.UEIPAddress != nil {
-			ies = append(ies, ie.NewUEIPAddress(2, p.PDI.UEIPAddress.IPv4Address.String(), "", 0, 0))
+		// TS 29.244 7.5.3.2 / 5.21: UE IP Address in Created PDR is only
+		// included when the CP delegated allocation to the UP via CHV4/CHV6
+		// (flags bits 5/6), to report back the address the UP chose. This
+		// driver has no UP-side allocator, so that address is never
+		// available; a CP-allocated address (the common case, no CH flag)
+		// must never be echoed back here at all.
+		if addr := p.PDI.UEIPAddress; p.PDI != nil && addr != nil &&
+			addr.Flags&(ueIPAddressCHV4|ueIPAddressCHV6) != 0 && addr.IPv4Address != nil {
+			ies = append(ies, ie.NewUEIPAddress(2, addr.IPv4Address.String(), "", 0, 0))
 		}
 		if len(ies) > 1 {
 			result = append(result, ie.NewCreatedPDR(ies...))
