@@ -2,6 +2,7 @@ package pfcp
 
 import (
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -9,6 +10,7 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 
 	"github.com/free5gc/go-upf/internal/ees"
+	"github.com/free5gc/go-upf/internal/forwarder"
 	"github.com/free5gc/go-upf/internal/report"
 	"github.com/free5gc/go-upf/internal/rules"
 )
@@ -512,7 +514,11 @@ func (d *Dispatcher) sendSessModFailRsp(
 
 func ruleErrorResponse(err error) (uint8, []*ie.IE) {
 	var ieErr *ruleIEError
+	var executionErr *forwarder.ExecutionError
 	switch {
+	case errors.As(err, &executionErr):
+		return executionErrorResponse(executionErr)
+
 	case errors.As(err, &ieErr):
 		return ieErr.cause, []*ie.IE{ie.NewOffendingIE(ieErr.ieType)}
 
@@ -536,4 +542,46 @@ func ruleErrorResponse(err error) (uint8, []*ie.IE) {
 	default:
 		return ie.CauseSystemFailure, nil
 	}
+}
+
+func executionErrorResponse(executionErr *forwarder.ExecutionError) (uint8, []*ie.IE) {
+	if executionErr == nil || executionErr.HasRollbackFailure() {
+		return ie.CauseSystemFailure, nil
+	}
+	failure, ok := executionErr.FirstFailure()
+	if !ok || failure.Operation == forwarder.OpApplyAction {
+		return ie.CauseSystemFailure, nil
+	}
+	if errors.Is(failure.Err, syscall.ENOMEM) ||
+		errors.Is(failure.Err, syscall.ENOBUFS) ||
+		errors.Is(failure.Err, syscall.ENOSPC) {
+		return ie.CauseNoResourcesAvailable, nil
+	}
+	if errors.Is(failure.Err, syscall.ENODEV) ||
+		errors.Is(failure.Err, syscall.ENXIO) ||
+		errors.Is(failure.Err, syscall.EIO) ||
+		errors.Is(failure.Err, syscall.ENETDOWN) ||
+		errors.Is(failure.Err, syscall.EBUSY) ||
+		errors.Is(failure.Err, syscall.EPERM) ||
+		errors.Is(failure.Err, syscall.EACCES) {
+		return ie.CauseSystemFailure, nil
+	}
+
+	var ruleIDType uint8
+	switch failure.RuleType {
+	case forwarder.RuleTypePDR:
+		ruleIDType = ie.RuleIDTypePDR
+	case forwarder.RuleTypeFAR:
+		ruleIDType = ie.RuleIDTypeFAR
+	case forwarder.RuleTypeQER:
+		ruleIDType = ie.RuleIDTypeQER
+	case forwarder.RuleTypeURR:
+		ruleIDType = ie.RuleIDTypeURR
+	case forwarder.RuleTypeBAR:
+		ruleIDType = ie.RuleIDTypeBAR
+	default:
+		return ie.CauseRuleCreationModificationFailure, nil
+	}
+	return ie.CauseRuleCreationModificationFailure,
+		[]*ie.IE{ie.NewFailedRuleID(ruleIDType, failure.RuleID)}
 }
