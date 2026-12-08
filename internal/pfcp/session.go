@@ -30,6 +30,10 @@ type Session struct {
 	deletionRequested bool
 	cleanupRetryAt    time.Time
 	cleanupReports    []report.USAReport
+	// pendingUSAReports holds Usage Reports from a Session Report Request the
+	// SMF never acknowledged; the next successful report, or session cleanup,
+	// merges them in instead of losing the measured usage.
+	pendingUSAReports []report.USAReport
 
 	fteids           *fteidAllocator
 	trafficEndpoints map[uint8]*trafficEndpoint
