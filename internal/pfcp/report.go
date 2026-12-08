@@ -14,10 +14,57 @@ import (
 
 // The existing TX transaction retains this context until response or timeout.
 // Binding the request to its Session prevents a late response from deleting a
-// new Session that happens to reuse the same SEIDs.
+// new Session that happens to reuse the same SEIDs. usars is the Usage Report
+// data the request carries, if any, so a timeout can requeue it instead of a
+// caller having to decode it back out of the request's IEs.
 type sessionReportRequest struct {
 	*message.SessionReportRequest
 	session *Session
+	usars   []report.USAReport
+}
+
+// mergeUSAReports combines pending (not yet acknowledged) usage with a fresh
+// batch, summing the measurements of any shared URR rather than reporting it
+// twice or dropping either side.
+func mergeUSAReports(pending, fresh []report.USAReport) []report.USAReport {
+	if len(pending) == 0 {
+		return fresh
+	}
+	merged := make([]report.USAReport, len(pending), len(pending)+len(fresh))
+	copy(merged, pending)
+	byURR := make(map[uint32]int, len(pending))
+	for i, r := range merged {
+		byURR[r.URRID] = i
+	}
+	for _, r := range fresh {
+		if i, ok := byURR[r.URRID]; ok {
+			merged[i] = combineUSAReport(merged[i], r)
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
+// combineUSAReport merges b (newer) into a (older, e.g. pending), keeping a's
+// StartTime and b's EndTime so the result covers the whole combined period.
+func combineUSAReport(a, b report.USAReport) report.USAReport {
+	a.USARTrigger.Flags |= b.USARTrigger.Flags
+	a.VolumMeasure.Flags |= b.VolumMeasure.Flags
+	a.VolumMeasure.TotalVolume += b.VolumMeasure.TotalVolume
+	a.VolumMeasure.UplinkVolume += b.VolumMeasure.UplinkVolume
+	a.VolumMeasure.DownlinkVolume += b.VolumMeasure.DownlinkVolume
+	a.VolumMeasure.TotalPktNum += b.VolumMeasure.TotalPktNum
+	a.VolumMeasure.UplinkPktNum += b.VolumMeasure.UplinkPktNum
+	a.VolumMeasure.DownlinkPktNum += b.VolumMeasure.DownlinkPktNum
+	a.DuratMeasure.DurationValue += b.DuratMeasure.DurationValue
+	if b.QueryUrrRef != 0 {
+		a.QueryUrrRef = b.QueryUrrRef
+	}
+	if b.EndTime.After(a.EndTime) {
+		a.EndTime = b.EndTime
+	}
+	return a
 }
 
 func (d *Dispatcher) PopBufPkt(seid uint64, pdrid uint16) ([]byte, bool) {
@@ -129,6 +176,9 @@ func (d *Dispatcher) serveUSAReport(addr net.Addr, lSeid uint64, usars []report.
 
 // sendUSAReport also accepts a just-cleaned Session retained by the retry caller.
 func (d *Dispatcher) sendUSAReport(addr net.Addr, sess *Session, usars []report.USAReport) error {
+	usars = mergeUSAReports(sess.pendingUSAReports, usars)
+	sess.pendingUSAReports = nil
+
 	req := message.NewSessionReportRequest(
 		0,
 		0,
@@ -151,7 +201,7 @@ func (d *Dispatcher) sendUSAReport(addr net.Addr, sess *Session, usars []report.
 			))
 	}
 
-	err := d.transport.sendReqTo(&sessionReportRequest{SessionReportRequest: req, session: sess}, addr)
+	err := d.transport.sendReqTo(&sessionReportRequest{SessionReportRequest: req, session: sess, usars: usars}, addr)
 	return errors.Wrap(err, "serveUSAReport")
 }
 

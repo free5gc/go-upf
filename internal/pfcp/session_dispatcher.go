@@ -424,11 +424,25 @@ func (d *Dispatcher) handleSessionReportResponse(
 }
 
 func (d *Dispatcher) handleSessionReportRequestTimeout(
-	req *message.SessionReportRequest,
+	req message.Message,
 	addr net.Addr,
 ) {
 	d.log.Warnf("handleSessionReportRequestTimeout: SEID[%#x]", req.SEID())
-	// TODO?
+
+	// Only a Usage Report carries data worth preserving: a Downlink Data
+	// Report has nothing left to retry once paging itself has failed, but
+	// Usage Report measurements are otherwise lost for good, since the
+	// kernel-side counters it reported are already reset. Merge it into the
+	// next successful report instead.
+	bound, ok := req.(*sessionReportRequest)
+	if !ok || len(bound.usars) == 0 {
+		return
+	}
+	current, err := d.node.Session(bound.session.LocalID)
+	if err != nil || current != bound.session {
+		return // The reporting Session has already been cleaned up.
+	}
+	current.pendingUSAReports = mergeUSAReports(current.pendingUSAReports, bound.usars)
 }
 
 // createdPDRResponseIEs uses decoded PFCP metadata, never a datapath plan or IE retained by the driver.

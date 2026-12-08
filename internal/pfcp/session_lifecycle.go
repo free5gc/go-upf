@@ -112,8 +112,9 @@ func (s *Session) cleanup() ([]report.USAReport, error) {
 		s.fteids.drop(endpoint.localTEID())
 		delete(s.trafficEndpoints, id)
 	}
-	reports := s.cleanupReports
+	reports := mergeUSAReports(s.pendingUSAReports, s.cleanupReports)
 	s.cleanupReports = nil
+	s.pendingUSAReports = nil
 	return reports, nil
 }
 
