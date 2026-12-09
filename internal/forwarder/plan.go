@@ -19,6 +19,9 @@ const (
 	OpCreate OpType = iota
 	OpUpdate
 	OpRemove
+	OpQuery
+	OpApplyAction
+	OpRollback
 )
 
 func (op OpType) String() string {
@@ -29,6 +32,12 @@ func (op OpType) String() string {
 		return "Update"
 	case OpRemove:
 		return "Remove"
+	case OpQuery:
+		return "Query"
+	case OpApplyAction:
+		return "ApplyAction"
+	case OpRollback:
+		return "Rollback"
 	default:
 		return "Unknown"
 	}
@@ -188,17 +197,23 @@ func newSuccessfulExecutionResult(plan *modificationPlan) *executionResult {
 // TODO: URR rollback restores configuration only. Remove-and-recreate does not
 // preserve kernel accounting runtime; full restoration requires gtp5g support.
 //
-// Failed compensation is logged. The caller returns the original execution
-// error and leaves the published session rules at their pre-request state.
-// Kernel rules can differ from that state after a failed compensation.
-func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
+// Failed compensation is logged and returned alongside the primary execution
+// failure. Published session rules remain at their pre-request state, while a
+// rollback failure warns the PFCP layer that kernel state may differ.
+func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailure {
 	if applied == nil {
-		return
+		return nil
 	}
 
-	logFailure := func(operation string, err error) {
+	var failures []RuleFailure
+	logFailure := func(operation string, ruleType RuleType, ruleID uint32, err error) {
 		if err != nil {
-			g.log.Errorf("Rollback %s failed for SEID %#x: %v", operation, request.SEID, err)
+			wrapped := errors.Wrap(err, operation)
+			g.log.Errorf("Rollback %s %s[%#x] failed for SEID %#x: %v",
+				operation, ruleType, ruleID, request.SEID, err)
+			failures = append(failures, RuleFailure{
+				RuleType: ruleType, RuleID: ruleID, Operation: OpRollback, Err: wrapped,
+			})
 		}
 	}
 	before := request.Rollback
@@ -207,14 +222,16 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
 		p := applied.RemoveFARs[i]
 		if before != nil && before.FARs[p.FARID] != nil {
 			old := before.FARs[p.FARID]
-			logFailure("CreateFAR", gtp5gnl.CreateFAROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("CreateFAR", RuleTypeFAR, p.FARID,
+				gtp5gnl.CreateFAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 	for i := len(applied.RemoveQERs) - 1; i >= 0; i-- {
 		p := applied.RemoveQERs[i]
 		if before != nil && before.QERs[p.QERID] != nil {
 			old := before.QERs[p.QERID]
-			logFailure("CreateQER", gtp5gnl.CreateQEROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("CreateQER", RuleTypeQER, p.QERID,
+				gtp5gnl.CreateQEROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 	for i := len(applied.RemoveURRs) - 1; i >= 0; i-- {
@@ -222,7 +239,7 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
 		if before != nil && before.URRs[p.URRID] != nil {
 			old := before.URRs[p.URRID]
 			err := gtp5gnl.CreateURROID(g.client, g.link.link, old.OID, old.Attrs)
-			logFailure("CreateURR", err)
+			logFailure("CreateURR", RuleTypeURR, p.URRID, err)
 			if err == nil && old.ReportingTrigger.PERIO() && old.MeasurePeriod > 0 {
 				g.ps.AddPeriodReportTimer(request.SEID, old.URRID, old.MeasurePeriod)
 			}
@@ -232,14 +249,16 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
 		p := applied.RemoveBARs[i]
 		if before != nil && before.BARs[p.BARID] != nil {
 			old := before.BARs[p.BARID]
-			logFailure("CreateBAR", gtp5gnl.CreateBAROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("CreateBAR", RuleTypeBAR, uint32(p.BARID),
+				gtp5gnl.CreateBAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 	for i := len(applied.RemovePDRs) - 1; i >= 0; i-- {
 		p := applied.RemovePDRs[i]
 		if before != nil && before.PDRs[p.PDRID] != nil {
 			old := before.PDRs[p.PDRID]
-			logFailure("CreatePDR", gtp5gnl.CreatePDROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("CreatePDR", RuleTypePDR, uint32(p.PDRID),
+				gtp5gnl.CreatePDROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 
@@ -248,16 +267,20 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
 		p := applied.UpdatePDRs[i]
 		if before != nil && before.PDRs[p.PDRID] != nil {
 			old := before.PDRs[p.PDRID]
-			logFailure("Remove updated PDR", gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated PDR", gtp5gnl.CreatePDROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("Remove updated PDR", RuleTypePDR, uint32(p.PDRID),
+				gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID))
+			logFailure("Restore updated PDR", RuleTypePDR, uint32(p.PDRID),
+				gtp5gnl.CreatePDROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 	for i := len(applied.UpdateBARs) - 1; i >= 0; i-- {
 		p := applied.UpdateBARs[i]
 		if before != nil && before.BARs[p.BARID] != nil {
 			old := before.BARs[p.BARID]
-			logFailure("Remove updated BAR", gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated BAR", gtp5gnl.CreateBAROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("Remove updated BAR", RuleTypeBAR, uint32(p.BARID),
+				gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID))
+			logFailure("Restore updated BAR", RuleTypeBAR, uint32(p.BARID),
+				gtp5gnl.CreateBAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 	for i := len(applied.UpdateURRs) - 1; i >= 0; i-- {
@@ -265,12 +288,12 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
 		if before != nil && before.URRs[p.URRID] != nil {
 			old := before.URRs[p.URRID]
 			_, err := gtp5gnl.RemoveURROID(g.client, g.link.link, p.OID)
-			logFailure("Remove updated URR", err)
+			logFailure("Remove updated URR", RuleTypeURR, p.URRID, err)
 			if err == nil {
 				g.ps.DelPeriodReportTimer(request.SEID, p.URRID)
 			}
 			err = gtp5gnl.CreateURROID(g.client, g.link.link, old.OID, old.Attrs)
-			logFailure("Restore updated URR", err)
+			logFailure("Restore updated URR", RuleTypeURR, p.URRID, err)
 			if err == nil && old.ReportingTrigger.PERIO() && old.MeasurePeriod > 0 {
 				g.ps.AddPeriodReportTimer(request.SEID, old.URRID, old.MeasurePeriod)
 			}
@@ -280,43 +303,52 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) {
 		p := applied.UpdateQERs[i]
 		if before != nil && before.QERs[p.QERID] != nil {
 			old := before.QERs[p.QERID]
-			logFailure("Remove updated QER", gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated QER", gtp5gnl.CreateQEROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("Remove updated QER", RuleTypeQER, p.QERID,
+				gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID))
+			logFailure("Restore updated QER", RuleTypeQER, p.QERID,
+				gtp5gnl.CreateQEROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 	for i := len(applied.UpdateFARs) - 1; i >= 0; i-- {
 		p := applied.UpdateFARs[i]
 		if before != nil && before.FARs[p.FARID] != nil {
 			old := before.FARs[p.FARID]
-			logFailure("Remove updated FAR", gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated FAR", gtp5gnl.CreateFAROID(g.client, g.link.link, old.OID, old.Attrs))
+			logFailure("Remove updated FAR", RuleTypeFAR, p.FARID,
+				gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID))
+			logFailure("Restore updated FAR", RuleTypeFAR, p.FARID,
+				gtp5gnl.CreateFAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 
 	for i := len(applied.CreatePDRs) - 1; i >= 0; i-- {
 		p := applied.CreatePDRs[i]
-		logFailure("Remove created PDR", gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID))
+		logFailure("Remove created PDR", RuleTypePDR, uint32(p.PDRID),
+			gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID))
 	}
 	for i := len(applied.CreateBARs) - 1; i >= 0; i-- {
 		p := applied.CreateBARs[i]
-		logFailure("Remove created BAR", gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID))
+		logFailure("Remove created BAR", RuleTypeBAR, uint32(p.BARID),
+			gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID))
 	}
 	for i := len(applied.CreateURRs) - 1; i >= 0; i-- {
 		p := applied.CreateURRs[i]
 		_, err := gtp5gnl.RemoveURROID(g.client, g.link.link, p.OID)
-		logFailure("Remove created URR", err)
+		logFailure("Remove created URR", RuleTypeURR, p.URRID, err)
 		if err == nil {
 			g.ps.DelPeriodReportTimer(request.SEID, p.URRID)
 		}
 	}
 	for i := len(applied.CreateQERs) - 1; i >= 0; i-- {
 		p := applied.CreateQERs[i]
-		logFailure("Remove created QER", gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID))
+		logFailure("Remove created QER", RuleTypeQER, p.QERID,
+			gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID))
 	}
 	for i := len(applied.CreateFARs) - 1; i >= 0; i-- {
 		p := applied.CreateFARs[i]
-		logFailure("Remove created FAR", gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID))
+		logFailure("Remove created FAR", RuleTypeFAR, p.FARID,
+			gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID))
 	}
+	return failures
 }
 
 // With rollback metadata, stop at the first failure and attempt compensation.
@@ -328,34 +360,36 @@ func (g *Gtp5g) executeModificationPlan(
 	applied := result.AppliedPlan
 	transactional := plan.Rollback != nil
 
+	// Keep this as an error interface so the successful nil return does not
+	// become a non-nil interface containing a nil *ExecutionError.
 	var executionErr error
-	handleFailure := func(err error) bool {
-		g.log.Error(err)
+	handleFailure := func(failure *ExecutionError) bool {
+		g.log.Error(failure)
 		if transactional {
-			g.rollbackApplied(plan, applied)
+			failure.appendRollback(g.rollbackApplied(plan, applied))
 			result.AppliedPlan = newModificationPlan(plan.SEID)
 			result.USAReports = nil
 			return true
 		}
 		if executionErr == nil {
-			executionErr = err
+			executionErr = failure
 		}
 		return false
 	}
 
 	for _, p := range plan.CreateFARs {
 		if err := gtp5gnl.CreateFAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "modificationPlan: CreateFAR[%#x] failed", p.FARID)
-			handleFailure(wrapped)
-			return result, wrapped
+			failure := newExecutionError(OpCreate, RuleTypeFAR, p.FARID, err)
+			handleFailure(failure)
+			return result, failure
 		}
 		applied.CreateFARs = append(applied.CreateFARs, p)
 	}
 	for _, p := range plan.CreateQERs {
 		if err := gtp5gnl.CreateQEROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "modificationPlan: CreateQER[%#x] failed", p.QERID)
-			handleFailure(wrapped)
-			return result, wrapped
+			failure := newExecutionError(OpCreate, RuleTypeQER, p.QERID, err)
+			handleFailure(failure)
+			return result, failure
 		}
 		applied.CreateQERs = append(applied.CreateQERs, p)
 	}
@@ -365,47 +399,52 @@ func (g *Gtp5g) executeModificationPlan(
 		}
 		if err := gtp5gnl.CreateURROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
 			g.ps.DelPeriodReportTimer(plan.SEID, p.URRID)
-			wrapped := errors.Wrapf(err, "modificationPlan: CreateURR[%#x] failed", p.URRID)
-			handleFailure(wrapped)
-			return result, wrapped
+			failure := newExecutionError(OpCreate, RuleTypeURR, p.URRID, err)
+			handleFailure(failure)
+			return result, failure
 		}
 		applied.CreateURRs = append(applied.CreateURRs, p)
 	}
 	for _, p := range plan.CreateBARs {
 		if err := gtp5gnl.CreateBAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "modificationPlan: CreateBAR[%#x] failed", p.BARID)
-			handleFailure(wrapped)
-			return result, wrapped
+			failure := newExecutionError(OpCreate, RuleTypeBAR, uint32(p.BARID), err)
+			handleFailure(failure)
+			return result, failure
 		}
 		applied.CreateBARs = append(applied.CreateBARs, p)
 	}
 	for _, p := range plan.CreatePDRs {
 		if err := gtp5gnl.CreatePDROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "modificationPlan: CreatePDR[%#x] failed", p.PDRID)
-			handleFailure(wrapped)
-			return result, wrapped
+			failure := newExecutionError(OpCreate, RuleTypePDR, uint32(p.PDRID), err)
+			handleFailure(failure)
+			return result, failure
 		}
 		applied.CreatePDRs = append(applied.CreatePDRs, p)
 	}
 
 	for _, p := range plan.UpdateFARs {
 		if err := gtp5gnl.UpdateFAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdateFAR[%#x] failed", p.FARID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpUpdate, RuleTypeFAR, p.FARID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
 		applied.UpdateFARs = append(applied.UpdateFARs, p)
 		if !transactional && p.ApplyAction != nil {
-			g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
+			if err := g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction); err != nil {
+				failure := newExecutionError(OpApplyAction, RuleTypeFAR, p.FARID, err)
+				if handleFailure(failure) {
+					return result, failure
+				}
+			}
 		}
 	}
 	for _, p := range plan.UpdateQERs {
 		if err := gtp5gnl.UpdateQEROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdateQER[%#x] failed", p.QERID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpUpdate, RuleTypeQER, p.QERID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -414,9 +453,9 @@ func (g *Gtp5g) executeModificationPlan(
 	for _, p := range plan.UpdateURRs {
 		rs, err := gtp5gnl.UpdateURROID(g.client, g.link.link, p.OID, p.Attrs)
 		if err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdateURR[%#x] failed", p.URRID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpUpdate, RuleTypeURR, p.URRID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -427,9 +466,9 @@ func (g *Gtp5g) executeModificationPlan(
 	}
 	for _, p := range plan.UpdateBARs {
 		if err := gtp5gnl.UpdateBAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdateBAR[%#x] failed", p.BARID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpUpdate, RuleTypeBAR, uint32(p.BARID), err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -437,9 +476,9 @@ func (g *Gtp5g) executeModificationPlan(
 	}
 	for _, p := range plan.UpdatePDRs {
 		if err := gtp5gnl.UpdatePDROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdatePDR[%#x] failed", p.PDRID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpUpdate, RuleTypePDR, uint32(p.PDRID), err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -449,9 +488,9 @@ func (g *Gtp5g) executeModificationPlan(
 	for _, p := range plan.QueryURRs {
 		rs, err := gtp5gnl.GetReportOID(g.client, g.link.link, p.OID)
 		if err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: QueryURR[%#x] failed", p.URRID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpQuery, RuleTypeURR, p.URRID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -463,9 +502,9 @@ func (g *Gtp5g) executeModificationPlan(
 
 	for _, p := range plan.RemovePDRs {
 		if err := cleanupRemovalError(gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID), transactional); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: RemovePDR[%#x] failed", p.PDRID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpRemove, RuleTypePDR, uint32(p.PDRID), err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -473,9 +512,9 @@ func (g *Gtp5g) executeModificationPlan(
 	}
 	for _, p := range plan.RemoveBARs {
 		if err := cleanupRemovalError(gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID), transactional); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: RemoveBAR[%#x] failed", p.BARID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpRemove, RuleTypeBAR, uint32(p.BARID), err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -485,9 +524,9 @@ func (g *Gtp5g) executeModificationPlan(
 		rs, err := gtp5gnl.RemoveURROID(g.client, g.link.link, p.OID)
 		err = cleanupRemovalError(err, transactional)
 		if err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: RemoveURR[%#x] failed", p.URRID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpRemove, RuleTypeURR, p.URRID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -499,9 +538,9 @@ func (g *Gtp5g) executeModificationPlan(
 	}
 	for _, p := range plan.RemoveQERs {
 		if err := cleanupRemovalError(gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID), transactional); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: RemoveQER[%#x] failed", p.QERID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpRemove, RuleTypeQER, p.QERID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -509,9 +548,9 @@ func (g *Gtp5g) executeModificationPlan(
 	}
 	for _, p := range plan.RemoveFARs {
 		if err := cleanupRemovalError(gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID), transactional); err != nil {
-			wrapped := errors.Wrapf(err, "executeModificationPlan: RemoveFAR[%#x] failed", p.FARID)
-			if handleFailure(wrapped) {
-				return result, wrapped
+			failure := newExecutionError(OpRemove, RuleTypeFAR, p.FARID, err)
+			if handleFailure(failure) {
+				return result, failure
 			}
 			continue
 		}
@@ -521,10 +560,10 @@ func (g *Gtp5g) executeModificationPlan(
 	// 3GPP TS 29.244 V17.9.0, clause 6.3.3.3: a rejected modification
 	// retains the existing session context. Apply these side effects on success.
 	if transactional {
-		for _, p := range applied.UpdateFARs {
-			if p.ApplyAction != nil {
-				g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
-			}
+		if err := executeApplyActions(plan.SEID, applied.UpdateFARs, g.applyAction); err != nil {
+			failure := err.(*ExecutionError)
+			handleFailure(failure)
+			return result, failure
 		}
 		g.applyURRTimerUpdates(plan.Rollback, applied)
 	}
@@ -570,28 +609,44 @@ func (g *Gtp5g) applyURRTimerUpdates(before *rollbackPlan, applied *modification
 	}
 }
 
+func executeApplyActions(
+	seid uint64,
+	fars []*farPlan,
+	apply func(uint64, int, report.ApplyAction) error,
+) error {
+	for _, far := range fars {
+		if far.ApplyAction == nil {
+			continue
+		}
+		if err := apply(seid, int(far.FARID), *far.ApplyAction); err != nil {
+			return newExecutionError(OpApplyAction, RuleTypeFAR, far.FARID, err)
+		}
+	}
+	return nil
+}
+
 // A failed Create triggers compensation for earlier successful Creates.
 func (g *Gtp5g) executeEstablishmentPlan(
 	plan *modificationPlan,
 ) (*executionResult, error) {
 	result := newExecutionResult(plan.SEID)
 	applied := result.AppliedPlan
-	fail := func(err error) (*executionResult, error) {
-		g.rollbackApplied(plan, applied)
+	fail := func(failure *ExecutionError) (*executionResult, error) {
+		failure.appendRollback(g.rollbackApplied(plan, applied))
 		result.AppliedPlan = newModificationPlan(plan.SEID)
 		result.USAReports = nil
-		return result, err
+		return result, failure
 	}
 
 	for _, p := range plan.CreateFARs {
 		if err := gtp5gnl.CreateFAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			return fail(errors.Wrapf(err, "EstablishmentPlan: CreateFAR[%#x] failed", p.FARID))
+			return fail(newExecutionError(OpCreate, RuleTypeFAR, p.FARID, err))
 		}
 		applied.CreateFARs = append(applied.CreateFARs, p)
 	}
 	for _, p := range plan.CreateQERs {
 		if err := gtp5gnl.CreateQEROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			return fail(errors.Wrapf(err, "EstablishmentPlan: CreateQER[%#x] failed", p.QERID))
+			return fail(newExecutionError(OpCreate, RuleTypeQER, p.QERID, err))
 		}
 		applied.CreateQERs = append(applied.CreateQERs, p)
 	}
@@ -601,19 +656,19 @@ func (g *Gtp5g) executeEstablishmentPlan(
 		}
 		if err := gtp5gnl.CreateURROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
 			g.ps.DelPeriodReportTimer(plan.SEID, p.URRID)
-			return fail(errors.Wrapf(err, "EstablishmentPlan: CreateURR[%#x] failed", p.URRID))
+			return fail(newExecutionError(OpCreate, RuleTypeURR, p.URRID, err))
 		}
 		applied.CreateURRs = append(applied.CreateURRs, p)
 	}
 	for _, p := range plan.CreateBARs {
 		if err := gtp5gnl.CreateBAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			return fail(errors.Wrapf(err, "EstablishmentPlan: CreateBAR[%#x] failed", p.BARID))
+			return fail(newExecutionError(OpCreate, RuleTypeBAR, uint32(p.BARID), err))
 		}
 		applied.CreateBARs = append(applied.CreateBARs, p)
 	}
 	for _, p := range plan.CreatePDRs {
 		if err := gtp5gnl.CreatePDROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
-			return fail(errors.Wrapf(err, "EstablishmentPlan: CreatePDR[%#x] failed", p.PDRID))
+			return fail(newExecutionError(OpCreate, RuleTypePDR, uint32(p.PDRID), err))
 		}
 		applied.CreatePDRs = append(applied.CreatePDRs, p)
 	}

@@ -2,6 +2,7 @@ package pfcp
 
 import (
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,11 +18,146 @@ import (
 type authorizationDriver struct {
 	forwarder.SessionDatapath
 	modifications []*rules.RuleChangeSet
+	executionErr  error
 }
 
 func (d *authorizationDriver) Modify(c *rules.RuleChangeSet) (*forwarder.ApplyResult, error) {
 	d.modifications = append(d.modifications, c)
-	return &forwarder.ApplyResult{}, nil
+	return &forwarder.ApplyResult{}, d.executionErr
+}
+
+func TestSessionModificationExecutionFailureResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		executionError *forwarder.ExecutionError
+		wantCause      uint8
+		wantFailedRule bool
+	}{
+		{
+			name: "rule failure",
+			executionError: &forwarder.ExecutionError{Failures: []forwarder.RuleFailure{{
+				RuleType: forwarder.RuleTypeFAR, RuleID: 7,
+				Operation: forwarder.OpUpdate, Err: syscall.EINVAL,
+			}}},
+			wantCause: ie.CauseRuleCreationModificationFailure, wantFailedRule: true,
+		},
+		{
+			name: "resource exhaustion",
+			executionError: &forwarder.ExecutionError{Failures: []forwarder.RuleFailure{{
+				RuleType: forwarder.RuleTypeFAR, RuleID: 7,
+				Operation: forwarder.OpUpdate, Err: syscall.ENOSPC,
+			}}},
+			wantCause: ie.CauseNoResourcesAvailable,
+		},
+		{
+			name: "device failure",
+			executionError: &forwarder.ExecutionError{Failures: []forwarder.RuleFailure{{
+				RuleType: forwarder.RuleTypeFAR, RuleID: 7,
+				Operation: forwarder.OpUpdate, Err: syscall.ENODEV,
+			}}},
+			wantCause: ie.CauseSystemFailure,
+		},
+		{
+			name: "apply action runtime failure",
+			executionError: &forwarder.ExecutionError{Failures: []forwarder.RuleFailure{{
+				RuleType: forwarder.RuleTypeFAR, RuleID: 7,
+				Operation: forwarder.OpApplyAction, Err: syscall.EINVAL,
+			}}},
+			wantCause: ie.CauseSystemFailure,
+		},
+		{
+			name: "rollback failure overrides rule failure",
+			executionError: &forwarder.ExecutionError{Failures: []forwarder.RuleFailure{
+				{
+					RuleType: forwarder.RuleTypeFAR, RuleID: 7,
+					Operation: forwarder.OpUpdate, Err: syscall.EINVAL,
+				},
+				{
+					RuleType: forwarder.RuleTypeQER, RuleID: 9,
+					Operation: forwarder.OpRollback, Err: syscall.EIO,
+				},
+			}},
+			wantCause: ie.CauseSystemFailure,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &authorizationDriver{executionErr: tc.executionError}
+			cfg := &factory.Config{Pfcp: &factory.Pfcp{RetransTimeout: time.Minute}}
+			s := NewPfcpServer(cfg, forwarder.Empty{})
+			s.dispatcher.node.newDatapath = func(uint64) forwarder.SessionDatapath { return driver }
+			var err error
+			s.conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.conn.Close()) })
+			t.Cleanup(s.stopTrTimers)
+			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.2")})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, peer.Close()) })
+
+			ownerAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: 8805}
+			owner := s.dispatcher.node.EstablishAssociation("127.0.0.2", ownerAddr)
+			sess := s.dispatcher.node.CreateSession(owner, 0x1234)
+			sess.FARIDs[7] = &rules.FARConfig{FARID: 7}
+			req := message.NewSessionModificationRequest(0, 0, sess.LocalID, 1, 0,
+				ie.NewUpdateFAR(ie.NewFARID(7), ie.NewApplyAction(2)))
+			rx := NewRxTransaction(s, peer.LocalAddr(), req.Sequence())
+			s.rxTrans[rx.id] = rx
+			require.NoError(t, s.dispatcher.HandleRequest(req, peer.LocalAddr()))
+
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(time.Second)))
+			buf := make([]byte, 4096)
+			n, _, err := peer.ReadFromUDP(buf)
+			require.NoError(t, err)
+			msg, err := message.Parse(buf[:n])
+			require.NoError(t, err)
+			rsp := msg.(*message.SessionModificationResponse)
+			cause, err := rsp.Cause.Cause()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCause, cause)
+			if tc.wantFailedRule {
+				require.NotNil(t, rsp.FailedRuleID)
+				ruleType, err := rsp.FailedRuleID.RuleIDType()
+				require.NoError(t, err)
+				ruleID, err := rsp.FailedRuleID.FailedRuleID()
+				require.NoError(t, err)
+				require.Equal(t, ie.RuleIDTypeFAR, ruleType)
+				require.Equal(t, uint32(7), ruleID)
+			} else {
+				require.Nil(t, rsp.FailedRuleID)
+			}
+			require.Equal(t, &rules.FARConfig{FARID: 7}, sess.FARIDs[7],
+				"rejected request must not publish candidate state")
+		})
+	}
+}
+
+func TestExecutionFailureMapsEveryFailedRuleIDType(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ruleType forwarder.RuleType
+		wantType uint8
+	}{
+		{name: "PDR", ruleType: forwarder.RuleTypePDR, wantType: ie.RuleIDTypePDR},
+		{name: "FAR", ruleType: forwarder.RuleTypeFAR, wantType: ie.RuleIDTypeFAR},
+		{name: "QER", ruleType: forwarder.RuleTypeQER, wantType: ie.RuleIDTypeQER},
+		{name: "URR", ruleType: forwarder.RuleTypeURR, wantType: ie.RuleIDTypeURR},
+		{name: "BAR", ruleType: forwarder.RuleTypeBAR, wantType: ie.RuleIDTypeBAR},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executionErr := &forwarder.ExecutionError{Failures: []forwarder.RuleFailure{{
+				RuleType: tc.ruleType, RuleID: 17, Operation: forwarder.OpUpdate, Err: syscall.EINVAL,
+			}}}
+			cause, additionalIEs := ruleErrorResponse(executionErr)
+			require.Equal(t, ie.CauseRuleCreationModificationFailure, cause)
+			require.Len(t, additionalIEs, 1)
+			ruleType, err := additionalIEs[0].RuleIDType()
+			require.NoError(t, err)
+			ruleID, err := additionalIEs[0].FailedRuleID()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantType, ruleType)
+			require.Equal(t, uint32(17), ruleID)
+		})
+	}
 }
 
 func TestSessionModificationAuthorization(t *testing.T) {

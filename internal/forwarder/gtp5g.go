@@ -1,6 +1,7 @@
 package forwarder
 
 import (
+	stderrors "errors"
 	"net"
 	"sync"
 	"syscall"
@@ -304,16 +305,16 @@ func (g *Gtp5g) HandleReport(handler report.Handler) {
 	g.ps.Handle(handler, g.psQueryURR)
 }
 
-func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) {
+func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) error {
 	oid := gtp5gnl.OID{lSeid, uint64(farid)}
 	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
 	if err != nil {
-		g.log.Errorf("applyAction err: %+v", err)
-		return
+		return errors.Wrap(err, "get FAR")
 	}
 	if far.Action&report.APPLY_ACT_BUFF == 0 {
-		return
+		return nil
 	}
+	var actionErrors []error
 	switch {
 	case action.DROP():
 		// BUFF -> DROP
@@ -331,7 +332,12 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 			oid := gtp5gnl.OID{lSeid, uint64(pdrid)}
 			pdr, err := gtp5gnl.GetPDROID(g.client, g.link.link, oid)
 			if err != nil {
-				g.log.Warnf("applyAction GetPDROID err: %+v", err)
+				// A PDR removed by this request may still be referenced by the
+				// buffered FAR snapshot. Its absence is an expected condition.
+				if errors.Is(err, syscall.ENOENT) {
+					continue
+				}
+				actionErrors = append(actionErrors, errors.Wrapf(err, "get PDR[%#x]", pdrid))
 				continue
 			}
 			var qer *gtp5gnl.QER
@@ -339,7 +345,11 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 				oid := gtp5gnl.OID{lSeid, uint64(qerId)}
 				q, err := gtp5gnl.GetQEROID(g.client, g.link.link, oid)
 				if err != nil {
-					g.log.Warnf("applyAction GetQEROID err: %+v", err)
+					// QER removal in the same request is handled like PDR removal.
+					if errors.Is(err, syscall.ENOENT) {
+						continue
+					}
+					actionErrors = append(actionErrors, errors.Wrapf(err, "get QER[%#x]", qerId))
 					continue
 				}
 				if q.QFI != 0 {
@@ -354,12 +364,14 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 				}
 				err := g.WritePacket(far, qer, pkt)
 				if err != nil {
-					g.log.Warnf("applyAction WritePacket err: %+v", err)
+					actionErrors = append(actionErrors,
+						errors.Wrapf(err, "write buffered packet for PDR[%#x]", pdrid))
 					continue
 				}
 			}
 		}
 	}
+	return stderrors.Join(actionErrors...)
 }
 
 func (g *Gtp5g) WritePacket(far *gtp5gnl.FAR, qer *gtp5gnl.QER, pkt []byte) error {
