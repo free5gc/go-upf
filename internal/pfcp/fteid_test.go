@@ -489,12 +489,16 @@ func TestTrafficEndpointsAndPDRsOfOneRequest(t *testing.T) {
 		{ie.NewRemoveTrafficEndpoint(te2)},
 		{ie.NewCreateTrafficEndpoint(te2, chooseFTEID(0)), ie.NewRemoveTrafficEndpoint(te2)},
 		{ie.NewUpdateTrafficEndpoint(te1, chooseFTEID(0)), ie.NewRemoveTrafficEndpoint(te1)},
-		{ie.NewCreatePDR(ie.NewPDRID(4), ie.NewPrecedence(255),
-			ie.NewPDI(ie.NewSourceInterface(ie.SrcInterfaceAccess), te1, chooseFTEID(0)), ie.NewFARID(1))},
 	} {
 		mod = modify(t, s, peer, seid, uint32(6+seq), ies...)
-		requireCause(t, ie.CauseRuleCreationModificationFailure, mod.Cause)
+		// Table 8.2.80-1 defines no Failed Rule ID type for a Traffic Endpoint.
+		requireCause(t, ie.CauseRequestRejected, mod.Cause)
+		require.Nil(t, mod.FailedRuleID)
 	}
+	mod = modify(t, s, peer, seid, 11, ie.NewCreatePDR(ie.NewPDRID(4), ie.NewPrecedence(255),
+		ie.NewPDI(ie.NewSourceInterface(ie.SrcInterfaceAccess), te1, chooseFTEID(0)), ie.NewFARID(1)))
+	requireCause(t, ie.CauseRuleCreationModificationFailure, mod.Cause)
+	requireFailedRule(t, mod.FailedRuleID, ie.RuleIDTypePDR, 4)
 	require.Len(t, alloc.teids, held)
 	require.Len(t, session.trafficEndpoints, 1)
 	require.Len(t, session.PDRIDs, 3)

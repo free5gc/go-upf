@@ -1,7 +1,6 @@
 package forwarder
 
 import (
-	stderrors "errors"
 	"net"
 	"sync"
 	"syscall"
@@ -305,16 +304,15 @@ func (g *Gtp5g) HandleReport(handler report.Handler) {
 	g.ps.Handle(handler, g.psQueryURR)
 }
 
-func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) error {
+// drainBufferedPackets uses the newly installed forwarding parameters. Once
+// packets have been popped or sent, a rule rollback cannot recover them.
+func (g *Gtp5g) drainBufferedPackets(lSeid uint64, farid uint32, action report.ApplyAction) {
 	oid := gtp5gnl.OID{lSeid, uint64(farid)}
 	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
 	if err != nil {
-		return errors.Wrap(err, "get FAR")
+		g.log.Errorf("Drain buffered packets for SEID %#x: get FAR[%#x]: %v", lSeid, farid, err)
+		return
 	}
-	if far.Action&report.APPLY_ACT_BUFF == 0 {
-		return nil
-	}
-	var actionErrors []error
 	switch {
 	case action.DROP():
 		// BUFF -> DROP
@@ -332,12 +330,7 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 			oid := gtp5gnl.OID{lSeid, uint64(pdrid)}
 			pdr, err := gtp5gnl.GetPDROID(g.client, g.link.link, oid)
 			if err != nil {
-				// A PDR removed by this request may still be referenced by the
-				// buffered FAR snapshot. Its absence is an expected condition.
-				if errors.Is(err, syscall.ENOENT) {
-					continue
-				}
-				actionErrors = append(actionErrors, errors.Wrapf(err, "get PDR[%#x]", pdrid))
+				g.log.Warnf("Drain buffered packets for SEID %#x: get PDR[%#x]: %v", lSeid, pdrid, err)
 				continue
 			}
 			var qer *gtp5gnl.QER
@@ -345,11 +338,7 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 				oid := gtp5gnl.OID{lSeid, uint64(qerId)}
 				q, err := gtp5gnl.GetQEROID(g.client, g.link.link, oid)
 				if err != nil {
-					// QER removal in the same request is handled like PDR removal.
-					if errors.Is(err, syscall.ENOENT) {
-						continue
-					}
-					actionErrors = append(actionErrors, errors.Wrapf(err, "get QER[%#x]", qerId))
+					g.log.Warnf("Drain buffered packets for SEID %#x: get QER[%#x]: %v", lSeid, qerId, err)
 					continue
 				}
 				if q.QFI != 0 {
@@ -364,14 +353,11 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 				}
 				err := g.WritePacket(far, qer, pkt)
 				if err != nil {
-					actionErrors = append(actionErrors,
-						errors.Wrapf(err, "write buffered packet for PDR[%#x]", pdrid))
-					continue
+					g.log.Warnf("Write buffered packet for SEID %#x PDR[%#x]: %v", lSeid, pdrid, err)
 				}
 			}
 		}
 	}
-	return stderrors.Join(actionErrors...)
 }
 
 func (g *Gtp5g) WritePacket(far *gtp5gnl.FAR, qer *gtp5gnl.QER, pkt []byte) error {

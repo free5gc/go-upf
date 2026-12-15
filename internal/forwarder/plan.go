@@ -20,7 +20,6 @@ const (
 	OpUpdate
 	OpRemove
 	OpQuery
-	OpApplyAction
 	OpRollback
 )
 
@@ -34,8 +33,6 @@ func (op OpType) String() string {
 		return "Remove"
 	case OpQuery:
 		return "Query"
-	case OpApplyAction:
-		return "ApplyAction"
 	case OpRollback:
 		return "Rollback"
 	default:
@@ -222,7 +219,7 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.RemoveFARs[i]
 		if before != nil && before.FARs[p.FARID] != nil {
 			old := before.FARs[p.FARID]
-			logFailure("CreateFAR", RuleTypeFAR, p.FARID,
+			logFailure("Recreate removed", RuleTypeFAR, p.FARID,
 				gtp5gnl.CreateFAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -230,7 +227,7 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.RemoveQERs[i]
 		if before != nil && before.QERs[p.QERID] != nil {
 			old := before.QERs[p.QERID]
-			logFailure("CreateQER", RuleTypeQER, p.QERID,
+			logFailure("Recreate removed", RuleTypeQER, p.QERID,
 				gtp5gnl.CreateQEROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -239,7 +236,7 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		if before != nil && before.URRs[p.URRID] != nil {
 			old := before.URRs[p.URRID]
 			err := gtp5gnl.CreateURROID(g.client, g.link.link, old.OID, old.Attrs)
-			logFailure("CreateURR", RuleTypeURR, p.URRID, err)
+			logFailure("Recreate removed", RuleTypeURR, p.URRID, err)
 			if err == nil && old.ReportingTrigger.PERIO() && old.MeasurePeriod > 0 {
 				g.ps.AddPeriodReportTimer(request.SEID, old.URRID, old.MeasurePeriod)
 			}
@@ -249,7 +246,7 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.RemoveBARs[i]
 		if before != nil && before.BARs[p.BARID] != nil {
 			old := before.BARs[p.BARID]
-			logFailure("CreateBAR", RuleTypeBAR, uint32(p.BARID),
+			logFailure("Recreate removed", RuleTypeBAR, uint32(p.BARID),
 				gtp5gnl.CreateBAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -257,7 +254,7 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.RemovePDRs[i]
 		if before != nil && before.PDRs[p.PDRID] != nil {
 			old := before.PDRs[p.PDRID]
-			logFailure("CreatePDR", RuleTypePDR, uint32(p.PDRID),
+			logFailure("Recreate removed", RuleTypePDR, uint32(p.PDRID),
 				gtp5gnl.CreatePDROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -267,9 +264,9 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.UpdatePDRs[i]
 		if before != nil && before.PDRs[p.PDRID] != nil {
 			old := before.PDRs[p.PDRID]
-			logFailure("Remove updated PDR", RuleTypePDR, uint32(p.PDRID),
+			logFailure("Remove updated", RuleTypePDR, uint32(p.PDRID),
 				gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated PDR", RuleTypePDR, uint32(p.PDRID),
+			logFailure("Restore updated", RuleTypePDR, uint32(p.PDRID),
 				gtp5gnl.CreatePDROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -277,9 +274,9 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.UpdateBARs[i]
 		if before != nil && before.BARs[p.BARID] != nil {
 			old := before.BARs[p.BARID]
-			logFailure("Remove updated BAR", RuleTypeBAR, uint32(p.BARID),
+			logFailure("Remove updated", RuleTypeBAR, uint32(p.BARID),
 				gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated BAR", RuleTypeBAR, uint32(p.BARID),
+			logFailure("Restore updated", RuleTypeBAR, uint32(p.BARID),
 				gtp5gnl.CreateBAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -288,12 +285,12 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		if before != nil && before.URRs[p.URRID] != nil {
 			old := before.URRs[p.URRID]
 			_, err := gtp5gnl.RemoveURROID(g.client, g.link.link, p.OID)
-			logFailure("Remove updated URR", RuleTypeURR, p.URRID, err)
+			logFailure("Remove updated", RuleTypeURR, p.URRID, err)
 			if err == nil {
 				g.ps.DelPeriodReportTimer(request.SEID, p.URRID)
 			}
 			err = gtp5gnl.CreateURROID(g.client, g.link.link, old.OID, old.Attrs)
-			logFailure("Restore updated URR", RuleTypeURR, p.URRID, err)
+			logFailure("Restore updated", RuleTypeURR, p.URRID, err)
 			if err == nil && old.ReportingTrigger.PERIO() && old.MeasurePeriod > 0 {
 				g.ps.AddPeriodReportTimer(request.SEID, old.URRID, old.MeasurePeriod)
 			}
@@ -303,9 +300,9 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.UpdateQERs[i]
 		if before != nil && before.QERs[p.QERID] != nil {
 			old := before.QERs[p.QERID]
-			logFailure("Remove updated QER", RuleTypeQER, p.QERID,
+			logFailure("Remove updated", RuleTypeQER, p.QERID,
 				gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated QER", RuleTypeQER, p.QERID,
+			logFailure("Restore updated", RuleTypeQER, p.QERID,
 				gtp5gnl.CreateQEROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
@@ -313,39 +310,39 @@ func (g *Gtp5g) rollbackApplied(request, applied *modificationPlan) []RuleFailur
 		p := applied.UpdateFARs[i]
 		if before != nil && before.FARs[p.FARID] != nil {
 			old := before.FARs[p.FARID]
-			logFailure("Remove updated FAR", RuleTypeFAR, p.FARID,
+			logFailure("Remove updated", RuleTypeFAR, p.FARID,
 				gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID))
-			logFailure("Restore updated FAR", RuleTypeFAR, p.FARID,
+			logFailure("Restore updated", RuleTypeFAR, p.FARID,
 				gtp5gnl.CreateFAROID(g.client, g.link.link, old.OID, old.Attrs))
 		}
 	}
 
 	for i := len(applied.CreatePDRs) - 1; i >= 0; i-- {
 		p := applied.CreatePDRs[i]
-		logFailure("Remove created PDR", RuleTypePDR, uint32(p.PDRID),
+		logFailure("Remove created", RuleTypePDR, uint32(p.PDRID),
 			gtp5gnl.RemovePDROID(g.client, g.link.link, p.OID))
 	}
 	for i := len(applied.CreateBARs) - 1; i >= 0; i-- {
 		p := applied.CreateBARs[i]
-		logFailure("Remove created BAR", RuleTypeBAR, uint32(p.BARID),
+		logFailure("Remove created", RuleTypeBAR, uint32(p.BARID),
 			gtp5gnl.RemoveBAROID(g.client, g.link.link, p.OID))
 	}
 	for i := len(applied.CreateURRs) - 1; i >= 0; i-- {
 		p := applied.CreateURRs[i]
 		_, err := gtp5gnl.RemoveURROID(g.client, g.link.link, p.OID)
-		logFailure("Remove created URR", RuleTypeURR, p.URRID, err)
+		logFailure("Remove created", RuleTypeURR, p.URRID, err)
 		if err == nil {
 			g.ps.DelPeriodReportTimer(request.SEID, p.URRID)
 		}
 	}
 	for i := len(applied.CreateQERs) - 1; i >= 0; i-- {
 		p := applied.CreateQERs[i]
-		logFailure("Remove created QER", RuleTypeQER, p.QERID,
+		logFailure("Remove created", RuleTypeQER, p.QERID,
 			gtp5gnl.RemoveQEROID(g.client, g.link.link, p.OID))
 	}
 	for i := len(applied.CreateFARs) - 1; i >= 0; i-- {
 		p := applied.CreateFARs[i]
-		logFailure("Remove created FAR", RuleTypeFAR, p.FARID,
+		logFailure("Remove created", RuleTypeFAR, p.FARID,
 			gtp5gnl.RemoveFAROID(g.client, g.link.link, p.OID))
 	}
 	return failures
@@ -431,14 +428,6 @@ func (g *Gtp5g) executeModificationPlan(
 			continue
 		}
 		applied.UpdateFARs = append(applied.UpdateFARs, p)
-		if !transactional && p.ApplyAction != nil {
-			if err := g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction); err != nil {
-				failure := newExecutionError(OpApplyAction, RuleTypeFAR, p.FARID, err)
-				if handleFailure(failure) {
-					return result, failure
-				}
-			}
-		}
 	}
 	for _, p := range plan.UpdateQERs {
 		if err := gtp5gnl.UpdateQEROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
@@ -557,15 +546,17 @@ func (g *Gtp5g) executeModificationPlan(
 		applied.RemoveFARs = append(applied.RemoveFARs, p)
 	}
 
-	// 3GPP TS 29.244 V17.9.0, clause 6.3.3.3: a rejected modification
-	// retains the existing session context. Apply these side effects on success.
+	// All rule operations succeeded. Only now perform irreversible packet I/O
+	// (TS 29.244 clauses 5.2.4 and 6.3.3.3). A delivery error cannot undo a
+	// successful rule change or invalidate the usage reports already collected.
 	if transactional {
-		if err := executeApplyActions(plan.SEID, applied.UpdateFARs, g.applyAction); err != nil {
-			failure := err.(*ExecutionError)
-			handleFailure(failure)
-			return result, failure
-		}
 		g.applyURRTimerUpdates(plan.Rollback, applied)
+		for _, far := range applied.UpdateFARs {
+			action := far.ApplyAction
+			if action != nil && (action.DROP() || action.FORW()) && plan.Rollback.FARs[far.FARID].buffered() {
+				g.drainBufferedPackets(plan.SEID, far.FARID, *action)
+			}
+		}
 	}
 
 	return result, executionErr
@@ -607,22 +598,6 @@ func (g *Gtp5g) applyURRTimerUpdates(before *rollbackPlan, applied *modification
 			g.ps.AddPeriodReportTimer(applied.SEID, id, newPeriod)
 		}
 	}
-}
-
-func executeApplyActions(
-	seid uint64,
-	fars []*farPlan,
-	apply func(uint64, int, report.ApplyAction) error,
-) error {
-	for _, far := range fars {
-		if far.ApplyAction == nil {
-			continue
-		}
-		if err := apply(seid, int(far.FARID), *far.ApplyAction); err != nil {
-			return newExecutionError(OpApplyAction, RuleTypeFAR, far.FARID, err)
-		}
-	}
-	return nil
 }
 
 // A failed Create triggers compensation for earlier successful Creates.

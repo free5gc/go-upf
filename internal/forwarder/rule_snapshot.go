@@ -7,6 +7,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/free5gc/go-gtp5gnl"
+	"github.com/free5gc/go-upf/internal/report"
 )
 
 // ruleConfig is a private, owned copy of the last confirmed datapath configuration.
@@ -115,6 +116,21 @@ func snapshotBefore[K comparable, P any](current map[K]ruleConfig, creates, upda
 		}
 	}
 	return nil
+}
+
+// The kernel already has the new action when buffered packets are drained.
+// Read the previous action from the snapshot taken before the update.
+func (p *farPlan) buffered() bool {
+	if p == nil {
+		return false
+	}
+	for _, attr := range p.Attrs {
+		if attr.Type == gtp5gnl.FAR_APPLY_ACTION {
+			flags, ok := attr.Value.(nl.AttrU16)
+			return ok && flags&report.APPLY_ACT_BUFF != 0
+		}
+	}
+	return false
 }
 
 func (s *sessionDatapath) buildRollbackPlan(plan *modificationPlan) (*rollbackPlan, error) {
