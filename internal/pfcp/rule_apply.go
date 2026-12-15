@@ -45,7 +45,7 @@ func (s *Session) applyRuleChanges(
 		result, err = s.datapath.Modify(&execution)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: datapath execution: %w", ErrRuleCreationModificationFailed, err)
+		return nil, fmt.Errorf("datapath execution: %w", err)
 	}
 	// Every required query is part of execution. A query error therefore reaches
 	// the normal rollback path, before any Session state is published.

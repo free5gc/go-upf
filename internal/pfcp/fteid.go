@@ -8,6 +8,7 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 
+	"github.com/free5gc/go-upf/internal/forwarder"
 	"github.com/free5gc/go-upf/internal/logger"
 	"github.com/free5gc/go-upf/internal/rules"
 	"github.com/free5gc/go-upf/pkg/factory"
@@ -425,6 +426,11 @@ func preparePDRs(request []*ie.IE, resolve func(*ie.IE) (*ie.IE, error)) ([]*ie.
 		}
 		parsed, err := resolve(item)
 		if err != nil {
+			if err == ErrRuleNotFound || err == ErrRuleCreationModificationFailed {
+				if id, idErr := item.PDRID(); idErr == nil {
+					return nil, invalidRule(forwarder.RuleTypePDR, uint32(id), err)
+				}
+			}
 			return nil, err
 		}
 		result = append(result, parsed)

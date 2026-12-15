@@ -304,14 +304,13 @@ func (g *Gtp5g) HandleReport(handler report.Handler) {
 	g.ps.Handle(handler, g.psQueryURR)
 }
 
-func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) {
+// drainBufferedPackets uses the newly installed forwarding parameters. Once
+// packets have been popped or sent, a rule rollback cannot recover them.
+func (g *Gtp5g) drainBufferedPackets(lSeid uint64, farid uint32, action report.ApplyAction) {
 	oid := gtp5gnl.OID{lSeid, uint64(farid)}
 	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
 	if err != nil {
-		g.log.Errorf("applyAction err: %+v", err)
-		return
-	}
-	if far.Action&report.APPLY_ACT_BUFF == 0 {
+		g.log.Errorf("Drain buffered packets for SEID %#x: get FAR[%#x]: %v", lSeid, farid, err)
 		return
 	}
 	switch {
@@ -331,7 +330,7 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 			oid := gtp5gnl.OID{lSeid, uint64(pdrid)}
 			pdr, err := gtp5gnl.GetPDROID(g.client, g.link.link, oid)
 			if err != nil {
-				g.log.Warnf("applyAction GetPDROID err: %+v", err)
+				g.log.Warnf("Drain buffered packets for SEID %#x: get PDR[%#x]: %v", lSeid, pdrid, err)
 				continue
 			}
 			var qer *gtp5gnl.QER
@@ -339,7 +338,7 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 				oid := gtp5gnl.OID{lSeid, uint64(qerId)}
 				q, err := gtp5gnl.GetQEROID(g.client, g.link.link, oid)
 				if err != nil {
-					g.log.Warnf("applyAction GetQEROID err: %+v", err)
+					g.log.Warnf("Drain buffered packets for SEID %#x: get QER[%#x]: %v", lSeid, qerId, err)
 					continue
 				}
 				if q.QFI != 0 {
@@ -354,8 +353,7 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 				}
 				err := g.WritePacket(far, qer, pkt)
 				if err != nil {
-					g.log.Warnf("applyAction WritePacket err: %+v", err)
-					continue
+					g.log.Warnf("Write buffered packet for SEID %#x PDR[%#x]: %v", lSeid, pdrid, err)
 				}
 			}
 		}

@@ -2,6 +2,7 @@ package pfcp
 
 import (
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -9,6 +10,7 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 
 	"github.com/free5gc/go-upf/internal/ees"
+	"github.com/free5gc/go-upf/internal/forwarder"
 	"github.com/free5gc/go-upf/internal/report"
 	"github.com/free5gc/go-upf/internal/rules"
 )
@@ -185,7 +187,7 @@ func (d *Dispatcher) handleSessionModificationRequest(
 		return
 	}
 	if sess.closing {
-		d.sendSessModFailRsp(req, sess, addr, ie.CauseRuleCreationModificationFailure)
+		d.sendSessModFailRsp(req, sess, addr, ie.CauseRequestRejected)
 		return
 	}
 	if req.NodeID != nil {
@@ -512,7 +514,15 @@ func (d *Dispatcher) sendSessModFailRsp(
 
 func ruleErrorResponse(err error) (uint8, []*ie.IE) {
 	var ieErr *ruleIEError
+	var executionErr *forwarder.ExecutionError
+	var validationErr *ruleValidationError
 	switch {
+	case errors.As(err, &executionErr):
+		return executionErrorResponse(executionErr)
+
+	case errors.As(err, &validationErr):
+		return failedRuleResponse(ie.CauseRuleCreationModificationFailure, validationErr.kind, validationErr.id)
+
 	case errors.As(err, &ieErr):
 		return ieErr.cause, []*ie.IE{ie.NewOffendingIE(ieErr.ieType)}
 
@@ -531,9 +541,62 @@ func ruleErrorResponse(err error) (uint8, []*ie.IE) {
 	case errors.Is(err, ErrRuleNotFound) ||
 		errors.Is(err, ErrRuleCreationModificationFailed) ||
 		errors.Is(err, ErrMutualExclusionConflict):
-		return ie.CauseRuleCreationModificationFailure, nil
+		// Traffic Endpoints, for example, have no Failed Rule ID type.
+		return ie.CauseRequestRejected, nil
 
 	default:
 		return ie.CauseSystemFailure, nil
 	}
+}
+
+func executionErrorResponse(executionErr *forwarder.ExecutionError) (uint8, []*ie.IE) {
+	failure, ok := executionErr.FirstFailure()
+	if !ok {
+		return ie.CauseSystemFailure, nil
+	}
+	cause := executionFailureCause(failure)
+	if executionErr.HasRollbackFailure() {
+		cause = ie.CauseSystemFailure
+	}
+	// TS 29.244 §6.3.2.3 requires the first failed rule on establishment,
+	// including resource and system failures. Preserve it for all failed creates.
+	if cause == ie.CauseRuleCreationModificationFailure || failure.Operation == forwarder.OpCreate {
+		return failedRuleResponse(cause, failure.RuleType, failure.RuleID)
+	}
+	return cause, nil
+}
+
+func executionFailureCause(failure forwarder.RuleFailure) uint8 {
+	err := failure.Err
+	switch {
+	case errors.Is(err, syscall.ENOMEM), errors.Is(err, syscall.ENOBUFS), errors.Is(err, syscall.ENOSPC):
+		return ie.CauseNoResourcesAvailable
+	case failure.Operation == forwarder.OpQuery:
+		// A failed report read does not mean the URR could not be installed.
+		return ie.CauseSystemFailure
+	case errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOENT),
+		errors.Is(err, syscall.EEXIST), errors.Is(err, syscall.ERANGE):
+		return ie.CauseRuleCreationModificationFailure
+	default:
+		return ie.CauseSystemFailure
+	}
+}
+
+func failedRuleResponse(cause uint8, kind forwarder.RuleType, id uint32) (uint8, []*ie.IE) {
+	var ruleIDType uint8
+	switch kind {
+	case forwarder.RuleTypePDR:
+		ruleIDType = ie.RuleIDTypePDR
+	case forwarder.RuleTypeFAR:
+		ruleIDType = ie.RuleIDTypeFAR
+	case forwarder.RuleTypeQER:
+		ruleIDType = ie.RuleIDTypeQER
+	case forwarder.RuleTypeURR:
+		ruleIDType = ie.RuleIDTypeURR
+	case forwarder.RuleTypeBAR:
+		ruleIDType = ie.RuleIDTypeBAR
+	default:
+		return ie.CauseSystemFailure, nil
+	}
+	return cause, []*ie.IE{ie.NewFailedRuleID(ruleIDType, id)}
 }

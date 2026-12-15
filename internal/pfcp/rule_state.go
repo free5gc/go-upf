@@ -6,6 +6,7 @@ import (
 
 	"github.com/pkg/errors"
 
+	"github.com/free5gc/go-upf/internal/forwarder"
 	"github.com/free5gc/go-upf/internal/rules"
 )
 
@@ -48,7 +49,7 @@ func (s *Session) ValidateRuleState(changes *rules.RuleChangeSet) (*RuleState, e
 	if err := state.detachRemovedReferences(changes); err != nil {
 		return nil, err
 	}
-	if err := state.validateReferences(); err != nil {
+	if err := state.validateReferences(changes); err != nil {
 		return nil, err
 	}
 	if err := state.buildURRReferenceCounts(); err != nil {
@@ -60,7 +61,7 @@ func (s *Session) ValidateRuleState(changes *rules.RuleChangeSet) (*RuleState, e
 func (state *RuleState) validateOperations(changes *rules.RuleChangeSet) error {
 	s := state.sess
 	opsPDR, err := validateRuleOperations(
-		"PDR",
+		forwarder.RuleTypePDR,
 		func(id uint16) bool { _, ok := s.PDRIDs[id]; return ok },
 		changes.CreatePDRs, changes.UpdatePDRs, changes.RemovePDRs,
 		func(c rules.PDRConfig) uint16 { return c.PDRID },
@@ -72,7 +73,7 @@ func (state *RuleState) validateOperations(changes *rules.RuleChangeSet) error {
 	state.removedPDRs = opsPDR.removed
 	state.pdrOverrides = make(map[uint16]*rules.PDRConfig)
 	opsFAR, err := validateRuleOperations(
-		"FAR",
+		forwarder.RuleTypeFAR,
 		func(id uint32) bool { _, ok := s.FARIDs[id]; return ok },
 		changes.CreateFARs, changes.UpdateFARs, changes.RemoveFARs,
 		func(c rules.FARConfig) uint32 { return c.FARID },
@@ -84,7 +85,7 @@ func (state *RuleState) validateOperations(changes *rules.RuleChangeSet) error {
 	state.removedFARs = opsFAR.removed
 	state.farOverrides = make(map[uint32]*rules.FARConfig)
 	opsQER, err := validateRuleOperations(
-		"QER",
+		forwarder.RuleTypeQER,
 		func(id uint32) bool { _, ok := s.QERIDs[id]; return ok },
 		changes.CreateQERs, changes.UpdateQERs, changes.RemoveQERs,
 		func(c rules.QERConfig) uint32 { return c.QERID },
@@ -96,7 +97,7 @@ func (state *RuleState) validateOperations(changes *rules.RuleChangeSet) error {
 	state.removedQERs = opsQER.removed
 	state.qerOverrides = make(map[uint32]*rules.QERConfig)
 	opsURR, err := validateRuleOperations(
-		"URR",
+		forwarder.RuleTypeURR,
 		func(id uint32) bool { _, ok := s.URRIDs[id]; return ok },
 		changes.CreateURRs, changes.UpdateURRs, changes.RemoveURRs,
 		func(c rules.URRConfig) uint32 { return c.URRID },
@@ -108,7 +109,7 @@ func (state *RuleState) validateOperations(changes *rules.RuleChangeSet) error {
 	state.removedURRs = opsURR.removed
 	state.urrOverrides = make(map[uint32]*rules.URRConfig)
 	opsBAR, err := validateRuleOperations(
-		"BAR",
+		forwarder.RuleTypeBAR,
 		func(id uint8) bool { _, ok := s.BARIDs[id]; return ok },
 		changes.CreateBARs, changes.UpdateBARs, changes.RemoveBARs,
 		func(c rules.BARConfig) uint8 { return c.BARID },
@@ -121,7 +122,8 @@ func (state *RuleState) validateOperations(changes *rules.RuleChangeSet) error {
 	state.barOverrides = make(map[uint8]*rules.BARConfig)
 	for _, id := range changes.QueryURRs {
 		if _, removed := state.removedURRs[id]; removed {
-			return errors.Wrapf(ErrMutualExclusionConflict, "RemoveURR and QueryURR conflict for ID %d", id)
+			return invalidRule(forwarder.RuleTypeURR, id,
+				errors.Wrapf(ErrMutualExclusionConflict, "RemoveURR and QueryURR conflict for ID %d", id))
 		}
 		if _, created := opsURR.created[id]; !created {
 			if _, current := s.URRIDs[id]; !current {
@@ -271,13 +273,28 @@ func (state *RuleState) RangePDR(
 	return nil
 }
 
+// Preserve the identity of a rejected rule before the request reaches the
+// datapath. The dispatcher needs it for Failed Rule ID (TS 29.244 §8.2.80).
+type ruleValidationError struct {
+	kind forwarder.RuleType
+	id   uint32
+	err  error
+}
+
+func (e *ruleValidationError) Error() string { return e.err.Error() }
+func (e *ruleValidationError) Unwrap() error { return e.err }
+
+func invalidRule(kind forwarder.RuleType, id uint32, err error) error {
+	return &ruleValidationError{kind: kind, id: id, err: err}
+}
+
 type ruleOperations[K comparable] struct {
 	created map[K]struct{}
 	removed map[K]struct{}
 }
 
-func validateRuleOperations[K comparable, C, U any](
-	ruleName string,
+func validateRuleOperations[K uint8 | uint16 | uint32, C, U any](
+	kind forwarder.RuleType,
 	currentExists func(K) bool,
 	creates []C,
 	updates []U,
@@ -291,79 +308,42 @@ func validateRuleOperations[K comparable, C, U any](
 	}
 	updated := make(map[K]struct{}, len(updates))
 
+	fail := func(id K, err error) (ruleOperations[K], error) {
+		return ruleOperations[K]{}, invalidRule(kind, uint32(id), err)
+	}
 	for _, rule := range creates {
 		id := createID(rule)
 		if _, duplicate := operations.created[id]; duplicate {
-			return ruleOperations[K]{}, errors.Wrapf(
-				ErrMutualExclusionConflict,
-				"duplicate Create%s for ID %v",
-				ruleName,
-				id,
-			)
+			return fail(id, errors.Wrapf(ErrMutualExclusionConflict, "duplicate Create%s for ID %v", kind, id))
+		}
+		if currentExists(id) {
+			return fail(id, errors.Wrapf(ErrRuleCreationModificationFailed, "Create%s targets existing ID %v", kind, id))
 		}
 		operations.created[id] = struct{}{}
 	}
-	for _, rule := range updates {
-		updated[updateID(rule)] = struct{}{}
-	}
-	for _, id := range removes {
-		if _, duplicate := operations.removed[id]; duplicate {
-			return ruleOperations[K]{}, errors.Wrapf(
-				ErrMutualExclusionConflict,
-				"duplicate Remove%s for ID %v",
-				ruleName,
-				id,
-			)
-		}
-		if _, conflict := updated[id]; conflict {
-			return ruleOperations[K]{}, errors.Wrapf(
-				ErrMutualExclusionConflict,
-				"Remove%s and Update%s conflict for ID %v",
-				ruleName,
-				ruleName,
-				id,
-			)
-		}
-		operations.removed[id] = struct{}{}
-	}
-
-	for id := range operations.created {
-		if currentExists(id) {
-			return ruleOperations[K]{}, errors.Wrapf(
-				ErrRuleCreationModificationFailed,
-				"Create%s targets existing ID %v",
-				ruleName,
-				id,
-			)
-		}
-	}
-
 	available := func(id K) bool {
-		if _, exists := operations.created[id]; exists {
-			return true
-		}
-		return currentExists(id)
+		_, created := operations.created[id]
+		return created || currentExists(id)
 	}
 	for _, rule := range updates {
 		id := updateID(rule)
 		if !available(id) {
-			return ruleOperations[K]{}, errors.Wrapf(
-				ErrRuleNotFound,
-				"Update%s ID %v",
-				ruleName,
-				id,
-			)
+			return fail(id, errors.Wrapf(ErrRuleNotFound, "Update%s ID %v", kind, id))
 		}
+		updated[id] = struct{}{}
 	}
 	for _, id := range removes {
-		if !available(id) {
-			return ruleOperations[K]{}, errors.Wrapf(
-				ErrRuleNotFound,
-				"Remove%s ID %v",
-				ruleName,
-				id,
-			)
+		if _, duplicate := operations.removed[id]; duplicate {
+			return fail(id, errors.Wrapf(ErrMutualExclusionConflict, "duplicate Remove%s for ID %v", kind, id))
 		}
+		if _, conflict := updated[id]; conflict {
+			return fail(id, errors.Wrapf(ErrMutualExclusionConflict,
+				"Remove%s and Update%s conflict for ID %v", kind, kind, id))
+		}
+		if !available(id) {
+			return fail(id, errors.Wrapf(ErrRuleNotFound, "Remove%s ID %v", kind, id))
+		}
+		operations.removed[id] = struct{}{}
 	}
 
 	return operations, nil
@@ -471,35 +451,52 @@ func (state *RuleState) executionChanges(changes *rules.RuleChangeSet) rules.Rul
 	return execution
 }
 
-func (state *RuleState) validateReferences() error {
+func (state *RuleState) validateReferences(changes *rules.RuleChangeSet) error {
 	validate := func(id uint16, c *rules.PDRConfig) error {
+		missing := func(kind forwarder.RuleType, ref uint32) error {
+			err := errors.Wrapf(ErrRuleCreationModificationFailed, "PDR %d references missing %s %d", id, kind, ref)
+			if _, updated := state.pdrOverrides[id]; !updated {
+				// An unchanged PDR still needs the rule the request tried to remove.
+				return invalidRule(kind, ref, err)
+			}
+			return invalidRule(forwarder.RuleTypePDR, uint32(id), err)
+		}
 		if c.FARID != nil {
 			if _, ok := state.FAR(*c.FARID); !ok {
-				return errors.Wrapf(ErrRuleCreationModificationFailed, "PDR %d references missing FAR %d", id, *c.FARID)
+				return missing(forwarder.RuleTypeFAR, *c.FARID)
 			}
 		}
 		for _, qid := range c.QERIDs {
 			if _, ok := state.QER(qid); !ok {
-				return errors.Wrapf(ErrRuleCreationModificationFailed, "PDR %d references missing QER %d", id, qid)
+				return missing(forwarder.RuleTypeQER, qid)
 			}
 		}
 		for _, uid := range c.URRIDs {
 			if _, ok := state.URR(uid); !ok {
-				return errors.Wrapf(ErrRuleCreationModificationFailed, "PDR %d references missing URR %d", id, uid)
+				return missing(forwarder.RuleTypeURR, uid)
 			}
 		}
 		return nil
 	}
-	if len(state.removedFARs) > 0 || len(state.removedQERs) > 0 || len(state.removedURRs) > 0 {
-		return state.RangePDR(validate)
-	}
-	for id, c := range state.pdrOverrides {
-		if _, removed := state.removedPDRs[id]; removed {
-			continue
+	// Report the first invalid PDR in request order, independent of map iteration.
+	check := func(id uint16) error {
+		if c, ok := state.PDR(id); ok {
+			return validate(id, c)
 		}
-		if err := validate(id, c); err != nil {
+		return nil
+	}
+	for _, p := range changes.CreatePDRs {
+		if err := check(p.PDRID); err != nil {
 			return err
 		}
+	}
+	for _, p := range changes.UpdatePDRs {
+		if err := check(p.PDRID); err != nil {
+			return err
+		}
+	}
+	if len(state.removedFARs) > 0 || len(state.removedQERs) > 0 || len(state.removedURRs) > 0 {
+		return state.RangePDR(validate)
 	}
 	return nil
 }

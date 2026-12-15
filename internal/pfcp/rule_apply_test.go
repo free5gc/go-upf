@@ -50,7 +50,7 @@ func TestRuleTransactionPublishesOnlyAfterCompleteSuccess(t *testing.T) {
 	require.ErrorIs(t, err, failed)
 	require.Nil(t, reports)
 	cause, additionalIEs := ruleErrorResponse(err)
-	require.Equal(t, ie.CauseRuleCreationModificationFailure, cause)
+	require.Equal(t, ie.CauseSystemFailure, cause, "untyped backend error has no failed rule")
 	require.Empty(t, additionalIEs)
 	require.Same(t, original, s.QERIDs[7])
 	d.apply = func(c *rules.RuleChangeSet) (*forwarder.ApplyResult, error) {
