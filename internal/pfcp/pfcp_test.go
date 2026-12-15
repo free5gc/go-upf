@@ -142,6 +142,55 @@ func TestNotifySessReport(t *testing.T) {
 	wg.Wait()
 }
 
+// The forwarder's report servers can still call NotifySessReport() after the
+// main loop has returned, until the driver is closed. It must neither panic
+// (srCh must not be closed) nor block (nobody reads srCh any more).
+func TestNotifySessReportAfterMainLoopReturns(t *testing.T) {
+	// main() cannot listen on an address this host does not have, so it
+	// returns at once, through the same cleanup as when the server is stopped.
+	s := NewPfcpServer(
+		&factory.Config{
+			Pfcp: &factory.Pfcp{
+				Addr:   "192.0.2.1", // TEST-NET-1 (RFC 5737)
+				NodeID: "127.0.0.1",
+			},
+		},
+		forwarder.Empty{},
+	)
+	// Unbuffered, so a send can only complete while main() is reading.
+	s.srCh = make(chan report.SessReport)
+
+	var wg sync.WaitGroup
+	s.Start(&wg)
+	mainReturned := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(mainReturned)
+	}()
+	select {
+	case <-mainReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("main loop did not return; can this host listen on 192.0.2.1?")
+	}
+
+	// select picks one of the ready cases at random, so call it several times.
+	for i := 0; i < 16; i++ {
+		returned := make(chan any, 1)
+		go func() {
+			defer func() { returned <- recover() }()
+			s.NotifySessReport(report.SessReport{SEID: 1})
+		}()
+		select {
+		case p := <-returned:
+			if p != nil {
+				t.Fatalf("NotifySessReport panicked after the main loop returned: %v", p)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("NotifySessReport blocked after the main loop returned")
+		}
+	}
+}
+
 func TestNotifyTransTimeout(t *testing.T) {
 	s := &PfcpServer{
 		trToCh: make(chan TransactionTimeout),
