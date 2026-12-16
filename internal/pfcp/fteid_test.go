@@ -584,3 +584,27 @@ func TestPDIRejectsAmbiguousLocalFTEID(t *testing.T) {
 	require.False(t, installed, "a rejected establishment must install nothing")
 	require.Same(t, victimSession, alloc.teids[owned].owner)
 }
+
+func TestTrafficEndpointRejectsAmbiguousLocalFTEID(t *testing.T) {
+	s, d, peer := newFTEIDFixture(t, false)
+	alloc := &s.dispatcher.node.fteids
+
+	victim := establish(t, s, peer, 0x10, uplinkPDR(1, chooseFTEID(0)))
+	requireCause(t, ie.CauseRequestAccepted, victim.Cause)
+	owned := createdFTEIDs(t, victim.CreatedPDR)[1].TEID
+	victimSession, err := s.dispatcher.node.Session(upSEID(t, victim))
+	require.NoError(t, err)
+
+	// A Create Traffic Endpoint with two Local F-TEID IEs is rejected outright, the same as a PDI: otherwise
+	// localFTEID would validate only the first - here, an unused TEID - while te.pdi() installs whichever one
+	// parsePDI finds, here another session's.
+	te1 := ie.NewTrafficEndpointID(1)
+	ambiguous := ie.NewCreateTrafficEndpoint(te1, cpFTEID(0xBEEF), cpFTEID(owned))
+	rsp := establish(t, s, peer, 0x11, ambiguous, endpointPDR(2, te1))
+	requireCause(t, ie.CauseRuleCreationModificationFailure, rsp.Cause)
+	require.Nil(t, rsp.UPFSEID)
+
+	_, installed := d.pdrs[2]
+	require.False(t, installed, "a rejected establishment must install nothing")
+	require.Same(t, victimSession, alloc.teids[owned].owner)
+}
