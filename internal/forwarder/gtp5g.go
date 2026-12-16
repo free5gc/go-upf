@@ -304,30 +304,45 @@ func (g *Gtp5g) HandleReport(handler report.Handler) {
 	g.ps.Handle(handler, g.psQueryURR)
 }
 
-func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) {
-	oid := gtp5gnl.OID{lSeid, uint64(farid)}
+func (g *Gtp5g) bufferedPDRs(oid gtp5gnl.OID) []uint16 {
+	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
+	if err != nil {
+		g.log.Errorf("bufferedPDRs err: %+v", err)
+		return nil
+	}
+	if far.Action&report.APPLY_ACT_BUFF == 0 {
+		return nil
+	}
+	return far.PDRIDs
+}
+
+func (g *Gtp5g) dropBuffered(seid uint64, pdrID uint16) {
+	for {
+		if _, ok := g.bsnl.Pop(seid, pdrID); !ok {
+			return
+		}
+	}
+}
+
+// Read the committed action and tunnel together. A reassigned PDR may
+// still be buffering on its destination FAR.
+func (g *Gtp5g) applyAction(lSeid uint64, farID uint32, ids []uint16) {
+	oid := gtp5gnl.OID{lSeid, uint64(farID)}
 	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
 	if err != nil {
 		g.log.Errorf("applyAction err: %+v", err)
 		return
 	}
-	if far.Action&report.APPLY_ACT_BUFF == 0 {
-		return
-	}
+	action := report.ApplyAction{Flags: far.Action}
 	switch {
+	case action.BUFF():
+		return
 	case action.DROP():
-		// BUFF -> DROP
-		for _, pdrid := range far.PDRIDs {
-			for {
-				_, ok := g.bsnl.Pop(lSeid, pdrid)
-				if !ok {
-					break
-				}
-			}
+		for _, id := range ids {
+			g.dropBuffered(lSeid, id)
 		}
 	case action.FORW():
-		// BUFF -> FORW
-		for _, pdrid := range far.PDRIDs {
+		for _, pdrid := range ids {
 			oid := gtp5gnl.OID{lSeid, uint64(pdrid)}
 			pdr, err := gtp5gnl.GetPDROID(g.client, g.link.link, oid)
 			if err != nil {
