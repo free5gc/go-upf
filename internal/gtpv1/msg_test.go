@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestPDUSessionContainerEncodeQFI(t *testing.T) {
+	for qfi := uint8(0); qfi < 64; qfi++ {
+		// High input bits must not set the downlink PPP or RQI flags.
+		for _, input := range []uint8{qfi, qfi | 0xc0} {
+			container := PDUSessionContainer{PDUType: 0, QoSFlowID: input}
+			var b [4]byte
+			if _, err := container.Encode(b[:]); err != nil {
+				t.Fatal(err)
+			}
+			if b[3] != qfi {
+				t.Errorf("QoSFlowID %d: got QFI octet %d, want %d", input, b[3], qfi)
+			}
+		}
+	}
+}
+
 func TestMessage(t *testing.T) {
 	pkt := []byte{
 		0x34, 0xff, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x01,
