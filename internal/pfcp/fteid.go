@@ -221,14 +221,18 @@ func (r *fteidRequest) pdi(ies []*ie.IE, create bool) ([]*ie.IE, bool, error) {
 		return r.referTo(ies, pdiAt, pdrID, &endpointRef{id: id, pdi: pdi})
 	}
 	r.endpointRefs[pdrID] = nil
-	// More than one Local F-TEID in a PDI (Table 7.5.2.2-2 allows at most one) is rejected here rather than
-	// letting localFTEID validate one of them while rule parsing installs another.
-	if first := slices.IndexFunc(pdi, isFTEID); first >= 0 && slices.IndexFunc(pdi[first+1:], isFTEID) >= 0 {
-		return ies, false, ErrRuleCreationModificationFailed
-	}
+	received := len(pdi)
+	pdi = keepFirstFTEID(pdi)
+	repeated := len(pdi) != received
 	teid, err := r.localFTEID(pdi, r.localTEID(pdrID), create)
-	if err != nil || teid == 0 {
+	if err != nil {
 		return ies, false, err
+	}
+	if teid == 0 {
+		if repeated {
+			ies[pdiAt] = ie.NewPDI(pdi...)
+		}
+		return ies, repeated, nil
 	}
 	// On N4, no Updated PDR returns an F-TEID that the UP function chose (Table 7.5.5.5-1); release frees it.
 	if !create {
@@ -237,6 +241,21 @@ func (r *fteidRequest) pdi(ies []*ie.IE, create bool) ([]*ie.IE, bool, error) {
 	r.created[pdrID] = teid
 	ies[pdiAt] = ie.NewPDI(pdi...)
 	return ies, true, nil
+}
+
+// keepFirstFTEID drops from the IEs of a PDI or a Traffic Endpoint, in place, every Local F-TEID but the first: its
+// repetition is not specified, so only the first is handled (TS 29.244 clause 7.6.10). The F-TEID that localFTEID
+// checks is then the one that rule parsing, which takes the last, installs.
+func keepFirstFTEID(ies []*ie.IE) []*ie.IE {
+	found := false
+	return slices.DeleteFunc(ies, func(i *ie.IE) bool {
+		if !isFTEID(i) {
+			return false
+		}
+		repeated := found
+		found = true
+		return repeated
+	})
 }
 
 // localFTEID takes the Local F-TEID among the IEs of a PDI or a Traffic Endpoint whose TEID was current: it

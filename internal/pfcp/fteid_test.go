@@ -560,51 +560,84 @@ func TestMovingFTEIDToTrafficEndpointKeepsAllocationOwner(t *testing.T) {
 	require.Equal(t, 1, use.pdrs)
 }
 
-func TestPDIRejectsAmbiguousLocalFTEID(t *testing.T) {
+// repeatedFTEIDFixture is a UPF with a session that owns a TEID that the UP function chose, for PDR 1.
+func repeatedFTEIDFixture(t *testing.T) (*PfcpServer, *fteidDriver, *net.UDPConn, uint32, func()) {
+	t.Helper()
 	s, d, peer := newFTEIDFixture(t, false)
-	alloc := &s.dispatcher.node.fteids
-
 	victim := establish(t, s, peer, 0x10, uplinkPDR(1, chooseFTEID(0)))
 	requireCause(t, ie.CauseRequestAccepted, victim.Cause)
 	owned := createdFTEIDs(t, victim.CreatedPDR)[1].TEID
-	victimSession, err := s.dispatcher.node.Session(upSEID(t, victim))
+	session, err := s.dispatcher.node.Session(upSEID(t, victim))
 	require.NoError(t, err)
-
-	// A PDI with two Local F-TEID IEs is rejected outright (Table 7.5.2.2-2 allows at most one), even though
-	// the first of the two - an unused TEID - would pass ownership validation on its own: accepting it would
-	// leave the second, unvalidated TEID (here, another session's) to reach whichever rule installation
-	// actually uses from the PDI.
-	ambiguous := ie.NewCreatePDR(ie.NewPDRID(2), ie.NewPrecedence(255),
-		ie.NewPDI(ie.NewSourceInterface(ie.SrcInterfaceAccess), cpFTEID(0xBEEF), cpFTEID(owned)), ie.NewFARID(1))
-	rsp := establish(t, s, peer, 0x11, ambiguous)
-	requireCause(t, ie.CauseRuleCreationModificationFailure, rsp.Cause)
-	require.Nil(t, rsp.UPFSEID)
-
-	_, installed := d.pdrs[2]
-	require.False(t, installed, "a rejected establishment must install nothing")
-	require.Same(t, victimSession, alloc.teids[owned].owner)
+	requireUntouched := func() {
+		t.Helper()
+		use := s.dispatcher.node.fteids.teids[owned]
+		require.NotNil(t, use)
+		require.Same(t, session, use.owner)
+		require.Equal(t, 1, use.pdrs, "no other session holds the TEID")
+	}
+	return s, d, peer, owned, requireUntouched
 }
 
-func TestTrafficEndpointRejectsAmbiguousLocalFTEID(t *testing.T) {
-	s, d, peer := newFTEIDFixture(t, false)
-	alloc := &s.dispatcher.node.fteids
+// Only the first of repeated Local F-TEIDs is handled (TS 29.244 clause 7.6.10): the one that is checked is the one
+// that is installed, and a TEID of another session in a later one is never bound.
+func TestPDIRepeatedLocalFTEID(t *testing.T) {
+	s, d, peer, owned, requireUntouched := repeatedFTEIDFixture(t)
+	pdi := func(fteids ...*ie.IE) *ie.IE {
+		return ie.NewPDI(append([]*ie.IE{ie.NewSourceInterface(ie.SrcInterfaceAccess)}, fteids...)...)
+	}
+	create := func(id uint16, fteids ...*ie.IE) *ie.IE {
+		return ie.NewCreatePDR(ie.NewPDRID(id), ie.NewPrecedence(255), pdi(fteids...), ie.NewFARID(1))
+	}
 
-	victim := establish(t, s, peer, 0x10, uplinkPDR(1, chooseFTEID(0)))
-	requireCause(t, ie.CauseRequestAccepted, victim.Cause)
-	owned := createdFTEIDs(t, victim.CreatedPDR)[1].TEID
-	victimSession, err := s.dispatcher.node.Session(upSEID(t, victim))
-	require.NoError(t, err)
+	rsp := establish(t, s, peer, 0x11, create(2, cpFTEID(0xBEEF), cpFTEID(owned), cpFTEID(owned)))
+	requireCause(t, ie.CauseRequestAccepted, rsp.Cause)
+	require.Equal(t, uint32(0xBEEF), installedFTEID(t, d, 2).TEID)
+	requireUntouched()
+	seid := upSEID(t, rsp)
 
-	// A Create Traffic Endpoint with two Local F-TEID IEs is rejected outright, the same as a PDI: otherwise
-	// localFTEID would validate only the first - here, an unused TEID - while te.pdi() installs whichever one
-	// parsePDI finds, here another session's.
+	// The UP function chooses for a first F-TEID that has CH.
+	mod := modify(t, s, peer, seid, 0x20, create(3, chooseFTEID(0), cpFTEID(owned)))
+	requireCause(t, ie.CauseRequestAccepted, mod.Cause)
+	chosen := createdFTEIDs(t, mod.CreatedPDR)[3]
+	require.NotNil(t, chosen)
+	require.NotEqual(t, owned, chosen.TEID)
+	require.Equal(t, chosen, installedFTEID(t, d, 3))
+	requireUntouched()
+
+	mod = modify(t, s, peer, seid, 0x21,
+		ie.NewUpdatePDR(ie.NewPDRID(2), pdi(cpFTEID(0xCAFE), cpFTEID(owned))))
+	requireCause(t, ie.CauseRequestAccepted, mod.Cause)
+	require.Equal(t, uint32(0xCAFE), installedFTEID(t, d, 2).TEID)
+	requireUntouched()
+
+	// A first F-TEID of another session is rejected, whatever follows it.
+	rsp = establish(t, s, peer, 0x12, create(4, cpFTEID(owned), cpFTEID(0xF00D)))
+	requireCause(t, ie.CauseInvalidFTEIDAllocationOption, rsp.Cause)
+	require.NotContains(t, d.pdrs, uint16(4))
+	requireUntouched()
+}
+
+func TestTrafficEndpointRepeatedLocalFTEID(t *testing.T) {
+	s, d, peer, owned, requireUntouched := repeatedFTEIDFixture(t)
 	te1 := ie.NewTrafficEndpointID(1)
-	ambiguous := ie.NewCreateTrafficEndpoint(te1, cpFTEID(0xBEEF), cpFTEID(owned))
-	rsp := establish(t, s, peer, 0x11, ambiguous, endpointPDR(2, te1))
-	requireCause(t, ie.CauseRuleCreationModificationFailure, rsp.Cause)
-	require.Nil(t, rsp.UPFSEID)
 
-	_, installed := d.pdrs[2]
-	require.False(t, installed, "a rejected establishment must install nothing")
-	require.Same(t, victimSession, alloc.teids[owned].owner)
+	rsp := establish(t, s, peer, 0x11,
+		ie.NewCreateTrafficEndpoint(te1, cpFTEID(0xBEEF), cpFTEID(owned)), endpointPDR(2, te1))
+	requireCause(t, ie.CauseRequestAccepted, rsp.Cause)
+	require.Equal(t, uint32(0xBEEF), installedFTEID(t, d, 2).TEID)
+	requireUntouched()
+
+	mod := modify(t, s, peer, upSEID(t, rsp), 0x20,
+		ie.NewUpdateTrafficEndpoint(te1, cpFTEID(0xCAFE), cpFTEID(owned)))
+	requireCause(t, ie.CauseRequestAccepted, mod.Cause)
+	require.Equal(t, uint32(0xCAFE), installedFTEID(t, d, 2).TEID)
+	requireUntouched()
+
+	// A first F-TEID of another session is rejected, whatever follows it.
+	rsp = establish(t, s, peer, 0x12,
+		ie.NewCreateTrafficEndpoint(te1, cpFTEID(owned), cpFTEID(0xF00D)), endpointPDR(4, te1))
+	requireCause(t, ie.CauseInvalidFTEIDAllocationOption, rsp.Cause)
+	require.NotContains(t, d.pdrs, uint16(4))
+	requireUntouched()
 }

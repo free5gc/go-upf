@@ -127,12 +127,7 @@ func (r *fteidRequest) referTo(ies []*ie.IE, at int, pdrID uint16, ref *endpoint
 // those of an Update Traffic Endpoint and those of old that they do not replace (Table 7.5.4.13-1 NOTE 1). Its
 // Local F-TEID is taken as that of a PDR.
 func (r *fteidRequest) setEndpoint(id uint8, old *trafficEndpoint, ies []*ie.IE) error {
-	ies = slices.DeleteFunc(slices.Clone(ies), isTrafficEndpointID)
-	// More than one Local F-TEID in a Traffic Endpoint (Table 7.5.2.7-1 and 7.5.4.13-1 allow at most one) is
-	// rejected here rather than letting localFTEID validate one of them while te.pdi() installs another.
-	if first := slices.IndexFunc(ies, isFTEID); first >= 0 && slices.IndexFunc(ies[first+1:], isFTEID) >= 0 {
-		return ErrRuleCreationModificationFailed
-	}
+	ies = keepFirstFTEID(slices.DeleteFunc(slices.Clone(ies), isTrafficEndpointID))
 	teid, err := r.localFTEID(ies, old.localTEID(), old == nil)
 	if err != nil {
 		return err
