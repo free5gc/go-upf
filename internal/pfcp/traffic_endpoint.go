@@ -127,7 +127,7 @@ func (r *fteidRequest) referTo(ies []*ie.IE, at int, pdrID uint16, ref *endpoint
 // those of an Update Traffic Endpoint and those of old that they do not replace (Table 7.5.4.13-1 NOTE 1). Its
 // Local F-TEID is taken as that of a PDR.
 func (r *fteidRequest) setEndpoint(id uint8, old *trafficEndpoint, ies []*ie.IE) error {
-	ies = slices.DeleteFunc(slices.Clone(ies), isTrafficEndpointID)
+	ies = keepFirstFTEID(slices.DeleteFunc(slices.Clone(ies), isTrafficEndpointID))
 	teid, err := r.localFTEID(ies, old.localTEID(), old == nil)
 	if err != nil {
 		return err
