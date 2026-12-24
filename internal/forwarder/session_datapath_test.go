@@ -31,6 +31,8 @@ func (d *sessionDatapathTestDriver) QueryURR(seid uint64, id uint32) ([]report.U
 	return d.reports, d.err
 }
 
+func (d *sessionDatapathTestDriver) releaseBuffered(uint64, uint32, uint16) { d.calls++ }
+
 func (d *sessionDatapathTestDriver) executeEstablishmentPlan(plan *modificationPlan) (*executionResult, error) {
 	d.calls++
 	d.lastPlan = plan

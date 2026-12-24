@@ -58,6 +58,9 @@ func (d *Dispatcher) ServeReport(sr *report.SessReport) {
 				continue
 			}
 			d.log.Debugf("ServeReport: SEID(%#x), type(%s)", sr.SEID, r.Type())
+			if r.Action&report.APPLY_ACT_BUFF != 0 && sess.serveLatePacket(r) {
+				continue
+			}
 			if r.Action&report.APPLY_ACT_BUFF != 0 && len(r.BufPkt) > 0 {
 				sess.Push(r.PDRID, r.BufPkt)
 			}
@@ -82,6 +85,30 @@ func (d *Dispatcher) ServeReport(sr *report.SessReport) {
 			d.log.Errorln(err)
 		}
 	}
+}
+
+// serveLatePacket handles a packet that the kernel buffered before a modification that the event loop served first,
+// and reports whether it did. If the PDR's FAR no longer buffers, the packet is forwarded or dropped at once: stored,
+// it would wait for the FAR to buffer and stop again (TS 29.244 clause 5.2.4.2). That of a removed PDR is dropped.
+// The CP function needs no Downlink Data Report for either.
+func (s *Session) serveLatePacket(r report.DLDReport) bool {
+	pdr := s.PDRIDs[r.PDRID]
+	if pdr == nil {
+		s.log.Debugf("drop bufPkt of removed PDR[%#x]", r.PDRID)
+		return true
+	}
+	if pdr.FARID == nil {
+		return false
+	}
+	far := s.FARIDs[*pdr.FARID]
+	if far == nil || far.ApplyAction == nil || *far.ApplyAction&report.APPLY_ACT_BUFF != 0 {
+		return false
+	}
+	if len(r.BufPkt) > 0 {
+		s.Push(r.PDRID, r.BufPkt)
+		s.datapath.ReleaseBuffered(*pdr.FARID, r.PDRID)
+	}
+	return true
 }
 
 func (d *Dispatcher) serveDLDReport(addr net.Addr, lSeid uint64, pdrid uint16) error {

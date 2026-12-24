@@ -324,6 +324,10 @@ func (g *Gtp5g) dropBuffered(seid uint64, pdrID uint16) {
 	}
 }
 
+func (g *Gtp5g) releaseBuffered(seid uint64, farID uint32, pdrID uint16) {
+	g.applyAction(seid, farID, []uint16{pdrID})
+}
+
 // Read the committed action and tunnel together. A reassigned PDR may
 // still be buffering on its destination FAR.
 func (g *Gtp5g) applyAction(lSeid uint64, farID uint32, ids []uint16) {
