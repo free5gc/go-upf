@@ -31,6 +31,8 @@ func (d *sessionDatapathTestDriver) QueryURR(seid uint64, id uint32) ([]report.U
 	return d.reports, d.err
 }
 
+func (d *sessionDatapathTestDriver) releaseBuffered(uint64, uint32, uint16) { d.calls++ }
+
 func (d *sessionDatapathTestDriver) executeEstablishmentPlan(plan *modificationPlan) (*executionResult, error) {
 	d.calls++
 	d.lastPlan = plan
@@ -229,4 +231,28 @@ func TestCleanupTreatsOnlyMissingRuleAsAlreadyRemoved(t *testing.T) {
 	require.ErrorIs(t, cleanupRemovalError(syscall.ENOENT, true), syscall.ENOENT)
 	require.ErrorIs(t, cleanupRemovalError(syscall.EPERM, false), syscall.EPERM)
 	require.ErrorIs(t, cleanupRemovalError(syscall.ENODEV, false), syscall.ENODEV)
+}
+
+func TestBufferedQueuesAfterModification(t *testing.T) {
+	// Both FARs stop buffering. Swap two PDRs, leave one on its FAR,
+	// remove another, and keep unrelated and newly created PDRs out.
+	far2, far4 := uint32(2), uint32(4)
+	plan := newModificationPlan(1)
+	for _, patch := range []rules.PDRConfig{
+		{PDRID: 3, FARID: &far4},
+		{PDRID: 5, FARID: &far2},
+		{PDRID: 6, Precedence: new(uint32(10))},
+		{PDRID: 7, FARID: &far2},
+	} {
+		p, err := compilePDR(plan.SEID, patch, OpUpdate)
+		require.NoError(t, err)
+		plan.UpdatePDRs = append(plan.UpdatePDRs, p)
+	}
+	plan.RemovePDRs = []*pdrPlan{{PDRID: 8}, {PDRID: 9}}
+	plan.CreatePDRs = []*pdrPlan{{PDRID: 10}}
+	groups, removed := plan.bufferedQueues(map[uint16]uint32{3: 2, 5: 4, 6: 2, 8: 2, 10: 2})
+	require.Len(t, groups, 2)
+	require.ElementsMatch(t, []uint16{5, 6}, groups[2])
+	require.Equal(t, []uint16{3}, groups[4])
+	require.Equal(t, []uint16{8}, removed)
 }

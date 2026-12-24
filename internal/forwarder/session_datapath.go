@@ -15,6 +15,9 @@ type SessionDatapath interface {
 	Modify(*rules.RuleChangeSet) (*ApplyResult, error)
 	Cleanup(*rules.RuleChangeSet) (*ApplyResult, error)
 	QueryURR(uint32) ([]report.USAReport, error)
+	// ReleaseBuffered forwards or drops the packets stored for a PDR, by the
+	// applied action of its FAR. It keeps them if the FAR buffers.
+	ReleaseBuffered(farID uint32, pdrID uint16)
 }
 
 // ApplyResult contains protocol-neutral output. Failed transactions return no
@@ -35,6 +38,7 @@ type RemovedRules struct {
 // sessionBackend deliberately excludes driver shutdown and plan construction.
 type sessionBackend interface {
 	QueryURR(uint64, uint32) ([]report.USAReport, error)
+	releaseBuffered(seid uint64, farID uint32, pdrID uint16)
 	executeEstablishmentPlan(*modificationPlan) (*executionResult, error)
 	executeModificationPlan(*modificationPlan) (*executionResult, error)
 }
@@ -54,6 +58,10 @@ func NewSessionDatapath(driver Driver, localSEID uint64) SessionDatapath {
 
 func (s *sessionDatapath) QueryURR(urrID uint32) ([]report.USAReport, error) {
 	return s.backend.QueryURR(s.localSEID, urrID)
+}
+
+func (s *sessionDatapath) ReleaseBuffered(farID uint32, pdrID uint16) {
+	s.backend.releaseBuffered(s.localSEID, farID, pdrID)
 }
 
 func (s *sessionDatapath) validatePlan(plan *modificationPlan) error {

@@ -101,6 +101,8 @@ func (d paritySessionDatapath) QueryURR(id uint32) ([]report.USAReport, error) {
 	return d.parityDriver.QueryURR(d.seid, id)
 }
 
+func (d paritySessionDatapath) ReleaseBuffered(uint32, uint16) {}
+
 func (d *parityDriver) execute(kind string, p *rules.RuleChangeSet) (*forwarder.ApplyResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -16,6 +16,9 @@ func (Empty) QueryURR(uint64, uint32) ([]report.USAReport, error) {
 func (Empty) HandleReport(report.Handler) {
 }
 
+func (Empty) releaseBuffered(uint64, uint32, uint16) {
+}
+
 // Plan-based methods for two-phase commit
 
 func (Empty) executeModificationPlan(plan *modificationPlan) (*executionResult, error) {

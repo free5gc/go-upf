@@ -39,6 +39,7 @@ type pdrPlan struct {
 	OID   gtp5gnl.OID
 	Attrs []nl.Attr
 	PDRID uint16
+	FARID *uint32 // nil when the PDR update leaves its FAR unchanged
 }
 
 // farPlan contains validated FAR operation parameters
@@ -388,7 +389,14 @@ func (g *Gtp5g) executeModificationPlan(
 		applied.CreatePDRs = append(applied.CreatePDRs, p)
 	}
 
+	// Capture queue ownership before UpdatePDR can move or remove a PDR.
+	// Only successful FAR updates may release packets.
+	buffered := make(map[uint16]uint32)
 	for _, p := range plan.UpdateFARs {
+		var ids []uint16
+		if p.ApplyAction != nil && !p.ApplyAction.BUFF() {
+			ids = g.bufferedPDRs(p.OID)
+		}
 		if err := gtp5gnl.UpdateFAROID(g.client, g.link.link, p.OID, p.Attrs); err != nil {
 			wrapped := errors.Wrapf(err, "executeModificationPlan: UpdateFAR[%#x] failed", p.FARID)
 			if handleFailure(wrapped) {
@@ -397,8 +405,12 @@ func (g *Gtp5g) executeModificationPlan(
 			continue
 		}
 		applied.UpdateFARs = append(applied.UpdateFARs, p)
-		if !transactional && p.ApplyAction != nil {
-			g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
+		if transactional {
+			for _, id := range ids {
+				buffered[id] = p.FARID
+			}
+		} else if len(ids) != 0 {
+			g.applyAction(plan.SEID, p.FARID, ids)
 		}
 	}
 	for _, p := range plan.UpdateQERs {
@@ -521,12 +533,16 @@ func (g *Gtp5g) executeModificationPlan(
 	// 3GPP TS 29.244 V17.9.0, clause 6.3.3.3: a rejected modification
 	// retains the existing session context. Apply these side effects on success.
 	if transactional {
-		for _, p := range applied.UpdateFARs {
-			if p.ApplyAction != nil {
-				g.applyAction(plan.SEID, int(p.FARID), *p.ApplyAction)
-			}
-		}
 		g.applyURRTimerUpdates(plan.Rollback, applied)
+	}
+	if len(buffered) != 0 {
+		groups, removed := applied.bufferedQueues(buffered)
+		for _, id := range removed {
+			g.dropBuffered(plan.SEID, id)
+		}
+		for farID, ids := range groups {
+			g.applyAction(plan.SEID, farID, ids)
+		}
 	}
 
 	return result, executionErr
@@ -568,6 +584,33 @@ func (g *Gtp5g) applyURRTimerUpdates(before *rollbackPlan, applied *modification
 			g.ps.AddPeriodReportTimer(applied.SEID, id, newPeriod)
 		}
 	}
+}
+
+// bufferedQueues consumes the original queue associations after commit.
+// Follow each surviving PDR's final FAR exactly once, even when two FARs
+// stop buffering together. A removed PDR no longer has a forwarding path.
+func (m *modificationPlan) bufferedQueues(buffered map[uint16]uint32) (map[uint32][]uint16, []uint16) {
+	// CreatePDR runs before the FAR snapshot. New PDRs have no prior queues.
+	for _, p := range m.CreatePDRs {
+		delete(buffered, p.PDRID)
+	}
+	for _, p := range m.UpdatePDRs {
+		if _, ok := buffered[p.PDRID]; ok && p.FARID != nil {
+			buffered[p.PDRID] = *p.FARID
+		}
+	}
+	var removed []uint16
+	for _, p := range m.RemovePDRs {
+		if _, ok := buffered[p.PDRID]; ok {
+			delete(buffered, p.PDRID)
+			removed = append(removed, p.PDRID)
+		}
+	}
+	groups := make(map[uint32][]uint16)
+	for id, farID := range buffered {
+		groups[farID] = append(groups[farID], id)
+	}
+	return groups, removed
 }
 
 // A failed Create triggers compensation for earlier successful Creates.
