@@ -307,7 +307,11 @@ func (s *PfcpServer) sendReqTo(msg message.Message, addr net.Addr) error {
 	}
 
 	txtr := NewTxTransaction(s, addr, s.txSeq)
-	s.txSeq++
+	// Responses carry only the low 24 bits of the request sequence number.
+	s.txSeq = (s.txSeq + 1) & 0xffffff
+	if _, busy := s.txTrans[txtr.id]; busy {
+		return errors.Errorf("sendReqTo: transaction %s is still active", txtr.id)
+	}
 	s.txTrans[txtr.id] = txtr
 
 	return txtr.send(msg)
