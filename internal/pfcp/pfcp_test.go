@@ -1,6 +1,7 @@
 package pfcp
 
 import (
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/message"
 
 	"github.com/free5gc/go-upf/internal/forwarder"
@@ -45,6 +47,36 @@ func newTestPfcpServer() *PfcpServer {
 		},
 		forwarder.Empty{},
 	)
+}
+
+func TestSendReqToWrapsSequenceOnWire(t *testing.T) {
+	s := newTestPfcpServer()
+	s.cfg.Pfcp.RetransTimeout = time.Minute
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	s.conn = conn
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+	t.Cleanup(s.stopTrTimers)
+	addr := conn.LocalAddr()
+	s.txSeq = 0xffffff
+
+	for _, want := range []uint32{0xffffff, 0, 1} {
+		req := message.NewHeartbeatRequest(0, nil, nil)
+		require.NoError(t, s.sendReqTo(req, addr))
+		tx := s.txTrans[fmt.Sprintf("%s-%d", addr, want)]
+		require.NotNil(t, tx)
+		wire, err := message.Parse(tx.msgBuf)
+		require.NoError(t, err)
+		require.Equal(t, want, wire.Sequence())
+		require.Same(t, req, tx.req)
+	}
+
+	// A wrap must not replace a request still awaiting its response.
+	s.txSeq = 0
+	key := fmt.Sprintf("%s-0", addr)
+	pending := s.txTrans[key]
+	require.Error(t, s.sendReqTo(message.NewHeartbeatRequest(0, nil, nil), addr))
+	require.Same(t, pending, s.txTrans[key])
 }
 
 func TestNewPfcpServerInitializesDispatcher(t *testing.T) {
