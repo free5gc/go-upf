@@ -45,12 +45,26 @@ func (d *Dispatcher) handleAssociationSetupRequest(
 		return
 	}
 
+	// A peer re-establishes its own association only.
+	if node, ok := d.node.Association(peerNodeID); ok && !node.matchesPeer(addr) {
+		d.log.Warnf("Association Setup rejected: peer %v does not match Node ID %q", addr, peerNodeID)
+		d.sendAssociationSetupResponse(req, addr, ie.CauseRequestRejected)
+		return
+	}
+
 	// deleting the existing PFCP association and associated PFCP sessions,
 	// if a PFCP association was already established for the Node ID
 	// received in the request, regardless of the Recovery Timestamp
 	// received in the request.
 	d.node.EstablishAssociation(peerNodeID, addr)
+	d.sendAssociationSetupResponse(req, addr, ie.CauseRequestAccepted)
+}
 
+func (d *Dispatcher) sendAssociationSetupResponse(
+	req *message.AssociationSetupRequest,
+	addr net.Addr,
+	cause uint8,
+) {
 	features := []uint8{0, 2}
 	if d.node.fteids.addr != nil {
 		features[0] = 0x10
@@ -58,15 +72,12 @@ func (d *Dispatcher) handleAssociationSetupRequest(
 	rsp := message.NewAssociationSetupResponse(
 		req.Header.SequenceNumber,
 		newIeNodeID(d.node.NodeID),
-		ie.NewCause(ie.CauseRequestAccepted),
+		ie.NewCause(cause),
 		ie.NewRecoveryTimeStamp(d.node.RecoveryTime),
 		ie.NewUPFunctionFeatures(features...),
 	)
-
-	err = d.transport.sendRspTo(rsp, addr)
-	if err != nil {
+	if err := d.transport.sendRspTo(rsp, addr); err != nil {
 		d.log.Errorln(err)
-		return
 	}
 }
 
