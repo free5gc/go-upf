@@ -512,7 +512,17 @@ func (d *Dispatcher) sendSessModFailRsp(
 
 func ruleErrorResponse(err error) (uint8, []*ie.IE) {
 	var ieErr *ruleIEError
+	var barErr *missingBARError
 	switch {
+	// TS 29.244 V17.10.0 Tables 8.2.1-1, 7.5.3.1-1, 7.5.5.1-1 and 8.2.80-1:
+	// Cause 73 requires the ID of the rule that could not be applied.
+	case errors.As(err, &barErr):
+		failed := ie.NewFailedRuleID(ie.RuleIDTypeFAR, barErr.farID)
+		if barErr.removal {
+			failed = ie.NewFailedRuleID(ie.RuleIDTypeBAR, uint32(barErr.barID))
+		}
+		return ie.CauseRuleCreationModificationFailure, []*ie.IE{failed}
+
 	case errors.As(err, &ieErr):
 		return ieErr.cause, []*ie.IE{ie.NewOffendingIE(ieErr.ieType)}
 
