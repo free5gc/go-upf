@@ -30,6 +30,7 @@ func TestSessionEstablishmentOffendingIE(t *testing.T) {
 		{"faulty Node ID", []*ie.IE{ie.New(ie.NodeID, nil), fseid}, ie.CauseMandatoryIEIncorrect, ie.NodeID},
 		{"empty FQDN Node ID", []*ie.IE{emptyFQDN, fseid}, ie.CauseMandatoryIEIncorrect, ie.NodeID},
 		{"missing CP F-SEID", []*ie.IE{nodeID}, ie.CauseMandatoryIEMissing, ie.FSEID},
+		{"addressless CP F-SEID", []*ie.IE{nodeID, ie.NewFSEID(100, nil, nil)}, ie.CauseMandatoryIEIncorrect, ie.FSEID},
 		{"faulty CP F-SEID", []*ie.IE{nodeID, ie.New(ie.FSEID, nil)}, ie.CauseMandatoryIEIncorrect, ie.FSEID},
 		{
 			name:         "unknown Outer Header Removal description",

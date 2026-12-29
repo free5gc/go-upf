@@ -13,6 +13,7 @@ import (
 )
 
 type TxTransaction struct {
+	conn           *net.UDPConn
 	server         *PfcpServer
 	raddr          net.Addr
 	seq            uint32
@@ -42,7 +43,9 @@ func NewTxTransaction(
 	raddr net.Addr,
 	seq uint32,
 ) *TxTransaction {
+	// TS 29.244 V17.10.0 §6.4: keep the same UDP endpoint for retries.
 	tx := &TxTransaction{
+		conn:           server.conn,
 		server:         server,
 		raddr:          raddr,
 		seq:            seq,
@@ -69,7 +72,7 @@ func (tx *TxTransaction) send(req message.Message) error {
 	tx.msgBuf = b
 	tx.timer = tx.startTimer()
 
-	_, err = tx.server.conn.WriteTo(b, tx.raddr)
+	_, err = tx.conn.WriteTo(b, tx.raddr)
 	if err != nil {
 		return err
 	}
@@ -93,7 +96,7 @@ func (tx *TxTransaction) handleTimeout() {
 		// Start tx retransmission timer
 		tx.retransCount++
 		tx.log.Debugf("timeout, retransCount(%d)", tx.retransCount)
-		_, err := tx.server.conn.WriteTo(tx.msgBuf, tx.raddr)
+		_, err := tx.conn.WriteTo(tx.msgBuf, tx.raddr)
 		if err != nil {
 			tx.log.Errorf("retransmit[%d] error: %v", tx.retransCount, err)
 		}

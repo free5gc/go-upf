@@ -41,6 +41,17 @@ func (d *Dispatcher) eesSnapshot(sess *Session) (func(report.SessReport, ees.Ses
 	return nil, ees.SessionContext{}
 }
 
+// TS 29.244 V17.10.0 §§4.3.2, 8.2.37: the CP F-SEID supplies the session
+// endpoint. Prefer the existing IPv4 path for dual-stack peers and copy the decoded IP.
+func (s *Session) setCPFSEID(f *ie.FSEIDFields) {
+	ip := f.IPv4Address
+	if ip == nil {
+		ip = f.IPv6Address
+	}
+	s.RemoteID = f.SEID
+	s.reportIP = append(net.IP(nil), ip...)
+}
+
 func (d *Dispatcher) handleSessionEstablishmentRequest(
 	req *message.SessionEstablishmentRequest,
 	addr net.Addr,
@@ -83,8 +94,9 @@ func (d *Dispatcher) handleSessionEstablishmentRequest(
 		return
 	}
 	fseid, err := req.CPFSEID.FSEID()
-	if err != nil {
-		d.log.Errorln(err)
+	// TS 29.244 V17.10.0 Table 7.5.2.1-1 and §§7.6.8, 8.2.37 require an address.
+	if err != nil || (!fseid.HasIPv4() && !fseid.HasIPv6()) {
+		d.log.Errorln("Invalid CP F-SEID")
 		d.sendSessEstFailRsp(req, addr, ie.CauseMandatoryIEIncorrect, ie.NewOffendingIE(ie.FSEID))
 		return
 	}
@@ -92,6 +104,7 @@ func (d *Dispatcher) handleSessionEstablishmentRequest(
 
 	// allocate a session
 	sess := d.node.CreateSession(rnode, fseid.SEID)
+	sess.setCPFSEID(fseid)
 	fteids := sess.newFTEIDRequest(req.PFCPSEReqFlags != nil && req.PFCPSEReqFlags.HasRESTI(),
 		req.CreatePDR, req.CreateTrafficEndpoint)
 	defer fteids.release()
@@ -200,6 +213,17 @@ func (d *Dispatcher) handleSessionModificationRequest(
 			return
 		}
 	}
+	// TS 29.244 V17.10.0 Table 7.5.4.1-1 and §§7.6.8, 8.2.37:
+	// validate the replacement CP F-SEID before applying any changes.
+	var cp *ie.FSEIDFields
+	if req.CPFSEID != nil {
+		var decodeErr error
+		cp, decodeErr = req.CPFSEID.FSEID()
+		if decodeErr != nil || (!cp.HasIPv4() && !cp.HasIPv6()) {
+			d.sendSessModFailRsp(req, sess, addr, ie.CauseMandatoryIEIncorrect, ie.NewOffendingIE(ie.FSEID))
+			return
+		}
+	}
 	eesHandler, identity := d.eesSnapshot(sess)
 	fteids := sess.newFTEIDRequest(false,
 		req.CreatePDR, req.UpdatePDR, req.CreateTrafficEndpoint, req.UpdateTrafficEndpoint)
@@ -220,6 +244,10 @@ func (d *Dispatcher) handleSessionModificationRequest(
 		return
 	}
 
+	// TS 29.244 V17.10.0 §6.3.3.3 and Table 7.5.4.1-1: retain the old endpoint on rejection.
+	if cp != nil {
+		sess.setCPFSEID(cp)
+	}
 	d.node.publishEESIdentity(sess)
 	rsp := message.NewSessionModificationResponse(
 		0,             // mp
@@ -381,6 +409,13 @@ func (d *Dispatcher) handleSessionReportResponse(
 		current, err := d.node.Session(bound.session.LocalID)
 		if err != nil || current != bound.session {
 			return // The reporting Session has already been cleaned up.
+		}
+		// TS 29.244 V17.10.0 §6.3.5.3 and Table 7.5.4.1-1 Note 2:
+		// a late "context not found" for the old CP F-SEID must not
+		// remove the session now using a different endpoint.
+		if peer, ok := addr.(*net.UDPAddr); current.reportIP != nil &&
+			(current.RemoteID != bound.SEID() || !ok || peer == nil || !current.reportIP.Equal(peer.IP)) {
+			return
 		}
 		reportingSession = current
 	}

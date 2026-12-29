@@ -28,8 +28,9 @@ const (
 )
 
 type ReceivePacket struct {
-	RemoteAddr net.Addr
-	Buf        []byte
+	RemoteAddr   net.Addr
+	Buf          []byte
+	responseOnly bool
 }
 
 type TransType int
@@ -54,6 +55,9 @@ type PfcpServer struct {
 	srCh       chan report.SessReport
 	trToCh     chan TransactionTimeout
 	conn       *net.UDPConn
+	reportUDP6 *net.UDPConn
+	reportWG   sync.WaitGroup
+	reportDone chan struct{}
 	txTrans    map[string]*TxTransaction // key: RemoteAddr-Sequence
 	rxTrans    map[string]*RxTransaction // key: RemoteAddr-Sequence
 	txSeq      uint32
@@ -88,7 +92,7 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 		}
 
 		s.log.Infoln("pfcp server stopped")
-		s.stopTrTimers()
+		s.stopTransactions()
 		close(s.rcvCh)
 		close(s.srCh)
 		close(s.trToCh)
@@ -110,7 +114,7 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 	s.conn = conn
 
 	wg.Add(1)
-	go s.receiver(wg)
+	go s.receiver(wg, conn, nil)
 
 	cleanupTicker := time.NewTicker(time.Second)
 	defer cleanupTicker.Stop()
@@ -148,6 +152,10 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 
 			trID := fmt.Sprintf("%s-%d", rcvPkt.RemoteAddr, msg.Sequence())
 			if isRequest(msg) {
+				// The IPv6 report socket uses an ephemeral port for responses only.
+				if rcvPkt.responseOnly {
+					continue
+				}
 				s.log.Tracef("receive req pkt from %s", trID)
 				rx, ok := s.rxTrans[trID]
 				if !ok {
@@ -202,7 +210,7 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 	}
 }
 
-func (s *PfcpServer) receiver(wg *sync.WaitGroup) {
+func (s *PfcpServer) receiver(wg *sync.WaitGroup, conn *net.UDPConn, done <-chan struct{}) {
 	defer func() {
 		if p := recover(); p != nil {
 			// Print stack for panic to log. Fatalf() will let program exit.
@@ -216,8 +224,14 @@ func (s *PfcpServer) receiver(wg *sync.WaitGroup) {
 	buf := make([]byte, MAX_PFCP_MSG_LEN)
 	for {
 		s.log.Tracef("receiver starts to read...")
-		n, addr, err := s.conn.ReadFrom(buf)
+		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
+			if done != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					s.log.Errorf("IPv6 report receiver: %v", err)
+				}
+				return
+			}
 			s.log.Errorf("%+v", err)
 			// RemoteAddr is nil only here, to notify main() that the
 			// receiver has stopped. A received packet always carries a
@@ -229,9 +243,10 @@ func (s *PfcpServer) receiver(wg *sync.WaitGroup) {
 		s.log.Tracef("receiver reads message(len=%d)", n)
 		msgBuf := make([]byte, n)
 		copy(msgBuf, buf)
-		s.rcvCh <- ReceivePacket{
-			RemoteAddr: addr,
-			Buf:        msgBuf,
+		select {
+		case s.rcvCh <- ReceivePacket{RemoteAddr: addr, Buf: msgBuf, responseOnly: done != nil}:
+		case <-done:
+			return
 		}
 	}
 }
@@ -307,6 +322,21 @@ func (s *PfcpServer) sendReqTo(msg message.Message, addr net.Addr) error {
 	}
 
 	txtr := NewTxTransaction(s, addr, s.txSeq)
+	// TS 29.244 V17.10.0 §§4.2.2, 4.3.1–2: an IPv6 report destination
+	// can be advertised over IPv4. Allocate a local UDP source port on demand.
+	if peer, ok := addr.(*net.UDPAddr); ok && peer.IP.To4() == nil {
+		if s.reportUDP6 == nil {
+			conn, err := net.ListenUDP("udp6", nil)
+			if err != nil {
+				return errors.Wrap(err, "listen for IPv6 report responses")
+			}
+			s.reportUDP6 = conn
+			s.reportDone = make(chan struct{})
+			s.reportWG.Add(1)
+			go s.receiver(&s.reportWG, conn, s.reportDone)
+		}
+		txtr.conn = s.reportUDP6
+	}
 	s.txSeq++
 	s.txTrans[txtr.id] = txtr
 
@@ -326,6 +356,18 @@ func (s *PfcpServer) sendRspTo(msg message.Message, addr net.Addr) error {
 	}
 
 	return rxtr.send(msg)
+}
+
+func (s *PfcpServer) stopTransactions() {
+	if s.reportUDP6 != nil {
+		close(s.reportDone)
+		if err := s.reportUDP6.Close(); err != nil {
+			s.log.Errorf("Close IPv6 report socket: %v", err)
+		}
+		s.reportWG.Wait()
+		s.reportUDP6 = nil
+	}
+	s.stopTrTimers()
 }
 
 func (s *PfcpServer) stopTrTimers() {
