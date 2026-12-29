@@ -74,7 +74,7 @@ func newFTEIDFixture(t *testing.T, strict bool) (*PfcpServer, *fteidDriver, *net
 	s.conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.conn.Close()) })
-	t.Cleanup(s.stopTrTimers)
+	t.Cleanup(s.stopTransactions)
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.2")})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, peer.Close()) })

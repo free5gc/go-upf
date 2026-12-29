@@ -1,7 +1,6 @@
 package pfcp
 
 import (
-	"fmt"
 	"net"
 
 	"github.com/pkg/errors"
@@ -29,6 +28,20 @@ func (d *Dispatcher) PopBufPkt(seid uint64, pdrid uint16) ([]byte, bool) {
 	return sess.Pop(pdrid)
 }
 
+// TS 29.244 V17.10.0 §§4.2.2, 4.3.2: send requests to the session's
+// advertised destination on UDP 8805, independent of the request source port.
+func (s *Session) reportAddr() *net.UDPAddr {
+	if s.reportIP != nil {
+		return &net.UDPAddr{IP: s.reportIP, Port: factory.UpfPfcpDefaultPort}
+	}
+	// Locally created sessions without a CP F-SEID use the bound peer IP.
+	peer, ok := s.association.peerAddr.(*net.UDPAddr)
+	if !ok || peer == nil || len(peer.IP) == 0 {
+		return nil
+	}
+	return &net.UDPAddr{IP: peer.IP, Zone: peer.Zone, Port: factory.UpfPfcpDefaultPort}
+}
+
 func (d *Dispatcher) ServeReport(sr *report.SessReport) {
 	d.log.Debugf("ServeReport: SEID(%#x)", sr.SEID)
 	sess, err := d.node.Session(sr.SEID)
@@ -44,9 +57,8 @@ func (d *Dispatcher) ServeReport(sr *report.SessReport) {
 		}
 	}
 
-	addr := fmt.Sprintf("%s:%d", sess.association.PeerNodeID, factory.UpfPfcpDefaultPort)
-	laddr, err := net.ResolveUDPAddr("udp4", addr)
-	if err != nil {
+	addr := sess.reportAddr()
+	if addr == nil {
 		return
 	}
 
@@ -67,7 +79,7 @@ func (d *Dispatcher) ServeReport(sr *report.SessReport) {
 			if r.Action&report.APPLY_ACT_NOCP == 0 {
 				return
 			}
-			err := d.serveDLDReport(laddr, sr.SEID, r.PDRID)
+			err := d.serveDLDReport(addr, sr.SEID, r.PDRID)
 			if err != nil {
 				d.log.Errorln(err)
 			}
@@ -80,7 +92,7 @@ func (d *Dispatcher) ServeReport(sr *report.SessReport) {
 	}
 
 	if len(usars) > 0 {
-		err := d.serveUSAReport(laddr, sr.SEID, usars)
+		err := d.serveUSAReport(addr, sr.SEID, usars)
 		if err != nil {
 			d.log.Errorln(err)
 		}

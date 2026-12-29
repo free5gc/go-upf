@@ -1,6 +1,7 @@
 package pfcp
 
 import (
+	"net"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -36,6 +37,7 @@ type Session struct {
 	endpointRefs     map[uint16]*endpointRef
 	generation       uint64
 
+	reportIP    net.IP
 	association *PFCPAssociation // remote PFCP association that owns this session
 
 	datapath forwarder.SessionDatapath // execution handle owned by this session

@@ -241,6 +241,7 @@ func TestCleanupLateReportResponseDoesNotDeleteReplacement(t *testing.T) {
 
 func TestCleanupStillDeliversUsageReports(t *testing.T) {
 	node, s, backend := cleanupSession(t)
+	s.association.peerAddr = &net.UDPAddr{IP: net.ParseIP("127.0.0.3"), Port: 12345}
 	backend.run = func(*rules.RuleChangeSet) (*forwarder.ApplyResult, error) {
 		return nil, errors.New("unavailable")
 	}
@@ -253,7 +254,29 @@ func TestCleanupStillDeliversUsageReports(t *testing.T) {
 		report.USAReport{URRID: 3},
 	}})
 	req := transport.req.(*sessionReportRequest)
+	require.Equal(t, "127.0.0.3:8805", transport.reqAddr.String())
 	require.Len(t, req.UsageReport, 1)
 	require.Nil(t, req.DownlinkDataReport)
 	require.Zero(t, s.Len(11))
+}
+
+func TestCleanupRetryReportDestination(t *testing.T) {
+	node, s, backend := cleanupSession(t)
+	s.reportIP = net.ParseIP("127.0.0.4")
+	backend.run = func(c *rules.RuleChangeSet) (*forwarder.ApplyResult, error) {
+		if backend.calls == 1 {
+			return nil, errors.New("unavailable")
+		}
+		result := removedRules(c)
+		result.USAReports = []report.USAReport{{URRID: 3}}
+		return result, nil
+	}
+	_, err := node.deleteSession(s.LocalID)
+	require.Error(t, err)
+	transport := &messageTransportMock{}
+	d := newDispatcher(node, transport, node.log)
+	d.retrySessionCleanup(s.cleanupRetryAt)
+	require.NotNil(t, transport.req)
+	require.Equal(t, "127.0.0.4:8805", transport.reqAddr.String())
+	require.Len(t, transport.req.(*sessionReportRequest).UsageReport, 1)
 }

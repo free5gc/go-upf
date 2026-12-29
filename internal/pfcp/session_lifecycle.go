@@ -2,12 +2,10 @@ package pfcp
 
 import (
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/free5gc/go-upf/internal/report"
 	"github.com/free5gc/go-upf/internal/rules"
-	"github.com/free5gc/go-upf/pkg/factory"
 )
 
 const maxSessionCleanupAttempts = 3
@@ -141,14 +139,11 @@ func (d *Dispatcher) retrySessionCleanup(now time.Time) {
 		if !ok || active != sess.association {
 			continue
 		}
-		addr := active.peerAddr
+		addr := sess.reportAddr()
 		if addr == nil {
-			addr, err = net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", active.PeerNodeID, factory.UpfPfcpDefaultPort))
+			continue
 		}
-		if err == nil {
-			err = d.sendUSAReport(addr, sess, reports)
-		}
-		if err != nil {
+		if err := d.sendUSAReport(addr, sess, reports); err != nil {
 			d.log.Warnf("Session %#x final usage report: %v", sess.LocalID, err)
 		}
 	}
