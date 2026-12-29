@@ -1,6 +1,7 @@
 package pfcp
 
 import (
+	"fmt"
 	"math"
 	"sort"
 
@@ -46,6 +47,9 @@ func (s *Session) ValidateRuleState(changes *rules.RuleChangeSet) (*RuleState, e
 	}
 	state.buildOverlays(changes)
 	if err := state.detachRemovedReferences(changes); err != nil {
+		return nil, err
+	}
+	if err := state.validateBARReferences(changes); err != nil {
 		return nil, err
 	}
 	if err := state.validateReferences(); err != nil {
@@ -469,6 +473,56 @@ func (state *RuleState) executionChanges(changes *rules.RuleChangeSet) rules.Rul
 		execution.UpdatePDRs = append(execution.UpdatePDRs, pending[id])
 	}
 	return execution
+}
+
+type missingBARError struct {
+	farID   uint32
+	barID   uint8
+	removal bool
+}
+
+func (e *missingBARError) Error() string {
+	return fmt.Sprintf("FAR %d references missing BAR %d", e.farID, e.barID)
+}
+
+func (e *missingBARError) Unwrap() error { return ErrRuleCreationModificationFailed }
+
+// TS 29.244 V17.10.0 §5.2.4.1 and Tables 7.5.2.3-1, 7.5.4.3-1:
+// a FAR may reference a session BAR provisioned in the same request.
+// Check the final state in request order for the first failure (§6.3.2.3).
+func (state *RuleState) validateBARReferences(changes *rules.RuleChangeSet) error {
+	check := func(id uint32) error {
+		far, ok := state.FAR(id)
+		if ok && far.BARID != nil {
+			if _, exists := state.BAR(*far.BARID); !exists {
+				return &missingBARError{farID: id, barID: *far.BARID}
+			}
+		}
+		return nil
+	}
+	for _, far := range changes.CreateFARs {
+		if err := check(far.FARID); err != nil {
+			return err
+		}
+	}
+	for _, far := range changes.UpdateFARs {
+		if err := check(far.FARID); err != nil {
+			return err
+		}
+	}
+	// TS 29.244 V17.10.0 §6.3.3.3 requires rollback on rejection.
+	// We reject a removal that would leave an unchanged FAR without its BAR.
+	if len(state.removedBARs) != 0 {
+		for id := range state.sess.FARIDs {
+			far, ok := state.FAR(id)
+			if ok && far.BARID != nil {
+				if _, removed := state.removedBARs[*far.BARID]; removed {
+					return &missingBARError{farID: id, barID: *far.BARID, removal: true}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (state *RuleState) validateReferences() error {
